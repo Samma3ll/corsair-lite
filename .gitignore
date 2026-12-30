@@ -1,0 +1,17 @@
+# Binaries
+*.exe
+*.dll
+*.so
+*.dylib
+/bin/
+/dist/
+
+# Test & coverage
+*.test
+*.out
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

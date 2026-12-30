@@ -1,0 +1,489 @@
+//go:build windows
+
+package engine
+
+import (
+	"math"
+	"sync"
+	"time"
+
+	"github.com/Samma3ll/corsair-lite/internal/config"
+	"github.com/Samma3ll/corsair-lite/internal/corsair"
+)
+
+const emergencyCoolantTempC = 48.0
+
+// State is a thread-safe snapshot of both hardware telemetry and current user config.
+type State struct {
+	Hardware corsair.Snapshot
+	Config   config.Config
+	SavedAt  time.Time
+}
+
+// Engine manages the Commander CORE lifecycle, cooling loop, RGB animation loop, and config persistence.
+type Engine struct {
+	mu           sync.RWMutex
+	ctrl         *corsair.Controller
+	cfg          config.Config
+	snap         corsair.Snapshot
+	savedAt      time.Time
+	lastDuties   map[int]uint8
+	lastSpeedSet time.Time
+
+	speedWake chan struct{}
+	rgbWake   chan struct{}
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
+
+	cbMu       sync.RWMutex
+	listeners  []func(State)
+	stopped    bool
+}
+
+// New creates a new Engine with the given initial configuration.
+func New(cfg config.Config) *Engine {
+	cfg.Normalize()
+	return &Engine{
+		cfg:       cfg,
+		speedWake: make(chan struct{}, 1),
+		rgbWake:   make(chan struct{}, 1),
+		stopCh:    make(chan struct{}),
+	}
+}
+
+// Subscribe registers a callback invoked whenever telemetry or config changes.
+func (e *Engine) Subscribe(fn func(State)) {
+	e.cbMu.Lock()
+	defer e.cbMu.Unlock()
+	e.listeners = append(e.listeners, fn)
+}
+
+func (e *Engine) notify() {
+	st := e.State()
+	e.cbMu.RLock()
+	fns := make([]func(State), len(e.listeners))
+	copy(fns, e.listeners)
+	e.cbMu.RUnlock()
+
+	for _, fn := range fns {
+		fn(st)
+	}
+}
+
+// State returns a copy of the current hardware + config state.
+func (e *Engine) State() State {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return State{
+		Hardware: e.snap,
+		Config:   e.cfg,
+		SavedAt:  e.savedAt,
+	}
+}
+
+// UpdateConfig mutates the configuration safely, persists it, and wakes the cooling & RGB workers.
+func (e *Engine) UpdateConfig(mutator func(*config.Config)) {
+	e.mu.Lock()
+	mutator(&e.cfg)
+	e.cfg.Normalize()
+	cfgCopy := e.cfg
+	e.mu.Unlock()
+
+	if err := config.Save(cfgCopy); err == nil {
+		e.mu.Lock()
+		e.savedAt = time.Now()
+		e.mu.Unlock()
+	}
+
+	e.wakeSpeed()
+	e.wakeRGB()
+	e.notify()
+}
+
+func (e *Engine) wakeSpeed() {
+	select {
+	case e.speedWake <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) wakeRGB() {
+	select {
+	case e.rgbWake <- struct{}{}:
+	default:
+	}
+}
+
+// Start launches the hardware telemetry/cooling loop and RGB loop.
+func (e *Engine) Start() {
+	e.wg.Add(2)
+	go e.coolingLoop()
+	go e.rgbLoop()
+}
+
+// Stop halts all loops and cleanly restores Commander CORE Hardware Mode.
+func (e *Engine) Stop() {
+	e.mu.Lock()
+	if e.stopped {
+		e.mu.Unlock()
+		return
+	}
+	e.stopped = true
+	close(e.stopCh)
+	e.mu.Unlock()
+
+	e.wg.Wait()
+
+	e.mu.Lock()
+	ctrl := e.ctrl
+	e.ctrl = nil
+	e.mu.Unlock()
+
+	if ctrl != nil {
+		_ = ctrl.Close()
+	}
+}
+
+func (e *Engine) ensureConnected() *corsair.Controller {
+	e.mu.RLock()
+	ctrl := e.ctrl
+	e.mu.RUnlock()
+	if ctrl != nil {
+		return ctrl
+	}
+
+	newCtrl, err := corsair.FindAndOpen()
+	if err != nil {
+		e.mu.Lock()
+		e.snap.Connected = false
+		e.snap.LastError = err.Error()
+		e.mu.Unlock()
+		e.notify()
+		return nil
+	}
+
+	snap := newCtrl.Snapshot()
+	e.mu.Lock()
+	e.ctrl = newCtrl
+	e.snap = snap
+	e.lastDuties = nil
+	e.mu.Unlock()
+
+	e.wakeSpeed()
+	e.wakeRGB()
+	e.notify()
+	return newCtrl
+}
+
+func (e *Engine) disconnectWithErr(err error) {
+	e.mu.Lock()
+	ctrl := e.ctrl
+	e.ctrl = nil
+	e.snap.Connected = false
+	if err != nil {
+		e.snap.LastError = err.Error()
+	}
+	e.mu.Unlock()
+
+	if ctrl != nil {
+		_ = ctrl.Close()
+	}
+	e.notify()
+}
+
+func (e *Engine) coolingLoop() {
+	defer e.wg.Done()
+
+	ticker := time.NewTicker(1500 * time.Millisecond)
+	defer ticker.Stop()
+
+	// Immediate first pass
+	e.coolingTick(true)
+
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-e.speedWake:
+			e.coolingTick(true)
+		case <-ticker.C:
+			e.coolingTick(false)
+		}
+	}
+}
+
+func (e *Engine) coolingTick(forceApply bool) {
+	ctrl := e.ensureConnected()
+	if ctrl == nil {
+		return
+	}
+
+	snap, err := ctrl.Poll()
+	if err != nil {
+		e.disconnectWithErr(err)
+		return
+	}
+
+	e.mu.RLock()
+	cfg := e.cfg
+	prevDuties := e.lastDuties
+	lastSet := e.lastSpeedSet
+	e.mu.RUnlock()
+
+	targets := computeTargets(snap, cfg)
+
+	needApply := forceApply || time.Since(lastSet) >= 10*time.Second || len(prevDuties) != len(targets)
+	if !needApply {
+		for ch, duty := range targets {
+			if prevDuties[ch] != duty {
+				needApply = true
+				break
+			}
+		}
+	}
+
+	if needApply && len(targets) > 0 {
+		if err := ctrl.SetSpeeds(targets); err != nil {
+			e.disconnectWithErr(err)
+			return
+		}
+		// Refresh snapshot target fields
+		for i := range snap.Fans {
+			if d, ok := targets[snap.Fans[i].Index]; ok {
+				snap.Fans[i].TargetPct = d
+			}
+		}
+		e.mu.Lock()
+		e.lastDuties = targets
+		e.lastSpeedSet = time.Now()
+		e.snap = snap
+		e.mu.Unlock()
+	} else {
+		for i := range snap.Fans {
+			if d, ok := targets[snap.Fans[i].Index]; ok {
+				snap.Fans[i].TargetPct = d
+			}
+		}
+		e.mu.Lock()
+		e.snap = snap
+		e.mu.Unlock()
+	}
+
+	e.notify()
+}
+
+func computeTargets(snap corsair.Snapshot, cfg config.Config) map[int]uint8 {
+	targets := make(map[int]uint8, len(snap.Fans))
+
+	tempC := 35.0
+	if snap.HasCoolant {
+		tempC = snap.CoolantTempC
+	} else if snap.HasProbe {
+		tempC = snap.ProbeTempC
+	}
+
+	emergency := snap.HasCoolant && snap.CoolantTempC >= emergencyCoolantTempC
+
+	pumpCurve := config.PumpCurve(cfg.CoolingPreset)
+	fanCurve := config.FanCurve(cfg.CoolingPreset)
+
+	for _, f := range snap.Fans {
+		if !f.Connected {
+			continue
+		}
+		var duty uint8
+		switch {
+		case emergency:
+			duty = 100
+		case cfg.CoolingPreset == config.PresetManual:
+			if f.IsPump {
+				duty = cfg.PumpDuty
+			} else if cfg.SyncFans {
+				duty = cfg.FanDuties[0]
+			} else {
+				fanIdx := f.Index - 1
+				if fanIdx < 0 {
+					fanIdx = 0
+				}
+				if fanIdx < len(cfg.FanDuties) {
+					duty = cfg.FanDuties[fanIdx]
+				} else {
+					duty = cfg.FanDuties[0]
+				}
+			}
+		default:
+			if f.IsPump {
+				duty = config.EvaluateCurve(pumpCurve, tempC)
+			} else {
+				duty = config.EvaluateCurve(fanCurve, tempC)
+			}
+		}
+		if f.IsPump && duty < corsair.MinSafePumpDuty {
+			duty = corsair.MinSafePumpDuty
+		}
+		targets[f.Index] = duty
+	}
+	return targets
+}
+
+func (e *Engine) rgbLoop() {
+	defer e.wg.Done()
+
+	start := time.Now()
+	var staticAppliedKey string
+
+	frameTimer := time.NewTimer(50 * time.Millisecond)
+	defer frameTimer.Stop()
+
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-e.rgbWake:
+			staticAppliedKey = ""
+		case <-frameTimer.C:
+		}
+
+		e.mu.RLock()
+		ctrl := e.ctrl
+		cfg := e.cfg
+		snap := e.snap
+		e.mu.RUnlock()
+
+		if ctrl == nil || !snap.Connected || snap.TotalLEDs == 0 {
+			frameTimer.Reset(400 * time.Millisecond)
+			continue
+		}
+
+		isAnimated := cfg.RGB.Mode == config.RGBModeBreathing ||
+			cfg.RGB.Mode == config.RGBModeRainbow ||
+			cfg.RGB.Mode == config.RGBModeTemp
+
+		if !isAnimated {
+			key := makeStaticKey(cfg.RGB, snap.TotalLEDs)
+			if key != staticAppliedKey {
+				frame := renderRGBFrame(cfg.RGB, snap, 0)
+				if err := ctrl.WriteRGBFrame(frame); err == nil {
+					staticAppliedKey = key
+				}
+			}
+			frameTimer.Reset(500 * time.Millisecond)
+			continue
+		}
+
+		elapsed := time.Since(start).Seconds()
+		frame := renderRGBFrame(cfg.RGB, snap, elapsed)
+		_ = ctrl.WriteRGBFrame(frame)
+		frameTimer.Reset(40 * time.Millisecond)
+	}
+}
+
+func makeStaticKey(r config.RGBConfig, totalLEDs int) string {
+	return string([]byte{
+		byte(len(r.Mode)),
+		r.Mode[0],
+		r.Brightness,
+		r.Color.R,
+		r.Color.G,
+		r.Color.B,
+		byte(totalLEDs >> 8),
+		byte(totalLEDs & 0xFF),
+	})
+}
+
+func renderRGBFrame(r config.RGBConfig, snap corsair.Snapshot, elapsedSec float64) []corsair.RGB {
+	n := snap.TotalLEDs
+	out := make([]corsair.RGB, n)
+	if n == 0 || r.Mode == config.RGBModeOff || r.Brightness == 0 {
+		return out
+	}
+
+	bright := float64(r.Brightness) / 100.0
+	speedFactor := 0.25 + (float64(r.Speed)/100.0)*2.25
+
+	switch r.Mode {
+	case config.RGBModeStatic:
+		c := scaleColor(r.Color, bright)
+		for i := range out {
+			out[i] = c
+		}
+
+	case config.RGBModeBreathing:
+		// Smooth sine wave between 12% and 100% brightness
+		wave := 0.56 + 0.44*math.Sin(elapsedSec*speedFactor*math.Pi)
+		c := scaleColor(r.Color, bright*wave)
+		for i := range out {
+			out[i] = c
+		}
+
+	case config.RGBModeRainbow:
+		baseHue := math.Mod(elapsedSec*speedFactor*60.0, 360.0)
+		for i := 0; i < n; i++ {
+			hue := math.Mod(baseHue+(float64(i)/float64(n))*360.0, 360.0)
+			rr, gg, bb := hsvToRGB(hue, 1.0, bright)
+			out[i] = corsair.RGB{R: rr, G: gg, B: bb}
+		}
+
+	case config.RGBModeTemp:
+		// Smooth gradient from cool blue (26°C) -> teal (32°C) -> amber (38°C) -> red (44°C+)
+		temp := snap.CoolantTempC
+		if !snap.HasCoolant {
+			temp = 32.0
+		}
+		t := (temp - 26.0) / 18.0
+		if t < 0 {
+			t = 0
+		}
+		if t > 1 {
+			t = 1
+		}
+		// Hue 210° (cool blue) down to 0° (hot red)
+		hue := (1.0 - t) * 210.0
+		rr, gg, bb := hsvToRGB(hue, 1.0, bright)
+		c := corsair.RGB{R: rr, G: gg, B: bb}
+		for i := range out {
+			out[i] = c
+		}
+	}
+
+	return out
+}
+
+func scaleColor(c config.ColorRGB, factor float64) corsair.RGB {
+	clamp := func(v float64) uint8 {
+		if v <= 0 {
+			return 0
+		}
+		if v >= 255 {
+			return 255
+		}
+		return uint8(v + 0.5)
+	}
+	return corsair.RGB{
+		R: clamp(float64(c.R) * factor),
+		G: clamp(float64(c.G) * factor),
+		B: clamp(float64(c.B) * factor),
+	}
+}
+
+func hsvToRGB(h, s, v float64) (uint8, uint8, uint8) {
+	c := v * s
+	x := c * (1 - math.Abs(math.Mod(h/60.0, 2)-1))
+	m := v - c
+	var r, g, b float64
+	switch {
+	case h < 60:
+		r, g, b = c, x, 0
+	case h < 120:
+		r, g, b = x, c, 0
+	case h < 180:
+		r, g, b = 0, c, x
+	case h < 240:
+		r, g, b = 0, x, c
+	case h < 300:
+		r, g, b = x, 0, c
+	default:
+		r, g, b = c, 0, x
+	}
+	return uint8((r+m)*255 + 0.5), uint8((g+m)*255 + 0.5), uint8((b+m)*255 + 0.5)
+}
