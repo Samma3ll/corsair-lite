@@ -55,4 +55,7 @@ func TestNormalizeClampsPumpSafetyFloor(t *testing.T) {
 	if cfg.RGB.Speed != 5 {
 		t.Fatalf("expected clamped speed 5, got %d", cfg.RGB.Speed)
 	}
+	if !cfg.RGB.SyncMSI || !cfg.RGB.SyncRAM {
+		t.Fatalf("expected SyncMSI and SyncRAM defaults to be true, got msi=%v ram=%v", cfg.RGB.SyncMSI, cfg.RGB.SyncRAM)
+	}
 }

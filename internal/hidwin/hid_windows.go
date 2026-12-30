@@ -31,6 +31,8 @@ var (
 	procHidDGetProductString      = modHid.NewProc("HidD_GetProductString")
 	procHidDGetSerialNumberString = modHid.NewProc("HidD_GetSerialNumberString")
 	procHidDFlushQueue            = modHid.NewProc("HidD_FlushQueue")
+	procHidDGetFeature            = modHid.NewProc("HidD_GetFeature")
+	procHidDSetFeature            = modHid.NewProc("HidD_SetFeature")
 )
 
 const (
@@ -74,29 +76,31 @@ type hidpCaps struct {
 
 // DeviceInfo describes an enumerated Windows HID interface.
 type DeviceInfo struct {
-	Path                   string
-	VendorID               uint16
-	ProductID              uint16
-	VersionNumber          uint16
-	UsagePage              uint16
-	Usage                  uint16
-	InputReportByteLength  uint16
-	OutputReportByteLength uint16
-	Manufacturer           string
-	Product                string
-	Serial                 string
+	Path                    string
+	VendorID                uint16
+	ProductID               uint16
+	VersionNumber           uint16
+	UsagePage               uint16
+	Usage                   uint16
+	InputReportByteLength   uint16
+	OutputReportByteLength  uint16
+	FeatureReportByteLength uint16
+	Manufacturer            string
+	Product                 string
+	Serial                  string
 }
 
 // Device wraps an open Windows HID handle using overlapped I/O so reads/writes support timeouts.
 type Device struct {
-	mu                     sync.Mutex
-	handle                 windows.Handle
-	readEvent              windows.Handle
-	writeEvent             windows.Handle
-	InputReportByteLength  int
-	OutputReportByteLength int
-	Info                   DeviceInfo
-	closed                 bool
+	mu                      sync.Mutex
+	handle                  windows.Handle
+	readEvent               windows.Handle
+	writeEvent              windows.Handle
+	InputReportByteLength   int
+	OutputReportByteLength  int
+	FeatureReportByteLength int
+	Info                    DeviceInfo
+	closed                  bool
 }
 
 // Enumerate returns all present HID interfaces matching vid/pid (0 acts as a wildcard).
@@ -235,6 +239,7 @@ func inspectPath(devPath string, filterVID, filterPID uint16) (DeviceInfo, bool)
 			info.Usage = caps.usage
 			info.InputReportByteLength = caps.inputReportByteLength
 			info.OutputReportByteLength = caps.outputReportByteLength
+			info.FeatureReportByteLength = caps.featureReportByteLength
 		}
 	}
 
@@ -283,12 +288,13 @@ func OpenPath(info DeviceInfo) (*Device, error) {
 	}
 
 	return &Device{
-		handle:                 h,
-		readEvent:              readEv,
-		writeEvent:             writeEv,
-		InputReportByteLength:  int(info.InputReportByteLength),
-		OutputReportByteLength: int(info.OutputReportByteLength),
-		Info:                   info,
+		handle:                  h,
+		readEvent:               readEv,
+		writeEvent:              writeEv,
+		InputReportByteLength:   int(info.InputReportByteLength),
+		OutputReportByteLength:  int(info.OutputReportByteLength),
+		FeatureReportByteLength: int(info.FeatureReportByteLength),
+		Info:                    info,
 	}, nil
 }
 
@@ -300,6 +306,45 @@ func (d *Device) Flush() {
 		return
 	}
 	procHidDFlushQueue.Call(uintptr(d.handle))
+}
+
+// GetFeature reads a HID feature report with the given Report ID and length (including byte 0 = reportID).
+func (d *Device) GetFeature(reportID byte, length int) ([]byte, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil, errors.New("hid device is closed")
+	}
+	if length <= 0 {
+		length = d.FeatureReportByteLength
+	}
+	if length <= 0 {
+		return nil, errors.New("invalid feature report length")
+	}
+	buf := make([]byte, length)
+	buf[0] = reportID
+	r1, _, err := procHidDGetFeature.Call(uintptr(d.handle), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if r1 == 0 {
+		return nil, fmt.Errorf("HidD_GetFeature(0x%02X, %d): %w", reportID, length, err)
+	}
+	return buf, nil
+}
+
+// SetFeature writes a HID feature report (byte 0 must be the Report ID).
+func (d *Device) SetFeature(data []byte) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return errors.New("hid device is closed")
+	}
+	if len(data) == 0 {
+		return errors.New("empty feature report")
+	}
+	r1, _, err := procHidDSetFeature.Call(uintptr(d.handle), uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)))
+	if r1 == 0 {
+		return fmt.Errorf("HidD_SetFeature(0x%02X, %d): %w", data[0], len(data), err)
+	}
+	return nil
 }
 
 // WriteReport sends a HID output report (including leading Report ID byte at index 0).

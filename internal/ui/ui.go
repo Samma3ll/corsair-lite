@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"strings"
 	"sync"
 
 	"gioui.org/app"
@@ -157,6 +158,8 @@ type viewState struct {
 	gSlider       widget.Float
 	bSlider       widget.Float
 	swatchBtns    [10]widget.Clickable
+	chkSyncMSI    widget.Bool
+	chkSyncRAM    widget.Bool
 
 	scrollList widget.List
 	synced     bool
@@ -207,6 +210,8 @@ func (m *Manager) renderFrame(gtx layout.Context, th *material.Theme, vs *viewSt
 	} else {
 		vs.syncFans.Value = cfg.SyncFans
 		vs.chkStartMin.Value = cfg.StartMinimized
+		vs.chkSyncMSI.Value = cfg.RGB.SyncMSI
+		vs.chkSyncRAM.Value = cfg.RGB.SyncRAM
 		if !vs.pumpSlider.Dragging() {
 			vs.pumpSlider.Value = float32(cfg.PumpDuty-50) / 50.0
 		}
@@ -341,6 +346,14 @@ func (m *Manager) renderFrame(gtx layout.Context, th *material.Theme, vs *viewSt
 			})
 		}
 	}
+	if vs.chkSyncMSI.Update(gtx) {
+		val := vs.chkSyncMSI.Value
+		m.eng.UpdateConfig(func(c *config.Config) { c.RGB.SyncMSI = val })
+	}
+	if vs.chkSyncRAM.Update(gtx) {
+		val := vs.chkSyncRAM.Value
+		m.eng.UpdateConfig(func(c *config.Config) { c.RGB.SyncRAM = val })
+	}
 
 	// Re-read latest state after any updates
 	st = m.eng.State()
@@ -384,6 +397,8 @@ func (m *Manager) renderFrame(gtx layout.Context, th *material.Theme, vs *viewSt
 func (vs *viewState) syncFromConfig(cfg config.Config) {
 	vs.syncFans.Value = cfg.SyncFans
 	vs.chkStartMin.Value = cfg.StartMinimized
+	vs.chkSyncMSI.Value = cfg.RGB.SyncMSI
+	vs.chkSyncRAM.Value = cfg.RGB.SyncRAM
 	vs.pumpSlider.Value = float32(cfg.PumpDuty-50) / 50.0
 	for i := 0; i < 6; i++ {
 		vs.fanSliders[i].Value = float32(cfg.FanDuties[i]) / 100.0
@@ -783,17 +798,90 @@ func (m *Manager) layoutRGBTab(gtx layout.Context, th *material.Theme, st engine
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 
-		// Detected RGB Ports Card
+		// Synced RGB Devices Card
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return drawCard(gtx, colCard, 10, func(gtx layout.Context) layout.Dimensions {
 				return layout.UniformInset(unit.Dp(12)).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					rows := []layout.FlexChild{
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							l := material.Body2(th, fmt.Sprintf("Detected RGB Devices (%d LEDs total)", st.Hardware.TotalLEDs))
+							l := material.Body2(th, "Synced RGB Devices")
 							l.Font.Weight = font.SemiBold
 							return l.Layout(gtx)
 						}),
-						layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+
+						// MSI Motherboard sync toggle + status
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							cb := material.CheckBox(th, &vs.chkSyncMSI, "Sync MSI Motherboard RGB")
+							cb.Size = unit.Dp(18)
+							cb.TextSize = unit.Sp(13)
+							cb.Color = colText
+							cb.IconColor = colAccent
+							return cb.Layout(gtx)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							status := "Searching for MSI Mystic Light HID..."
+							col := colMuted
+							if st.MSI.Connected {
+								fw := ""
+								if st.MSI.Firmware != "" {
+									fw = "  •  " + st.MSI.Firmware
+								}
+								status = fmt.Sprintf("%s%s  (%s)", st.MSI.Product, fw, strings.Join(st.MSI.Zones, ", "))
+								if cfg.RGB.SyncMSI {
+									col = colGreen
+								}
+							} else if st.MSI.LastError != "" {
+								status = "Not detected: " + st.MSI.LastError
+								col = colAmber
+							}
+							return layout.Inset{Left: unit.Dp(26), Top: unit.Dp(2), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								l := material.Caption(th, status)
+								l.Color = col
+								return l.Layout(gtx)
+							})
+						}),
+
+						// ENE RAM sync toggle + status
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							cb := material.CheckBox(th, &vs.chkSyncRAM, "Sync RAM Stick RGB (SMBus)")
+							cb.Size = unit.Dp(18)
+							cb.TextSize = unit.Sp(13)
+							cb.Color = colText
+							cb.IconColor = colAccent
+							return cb.Layout(gtx)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							status := "Searching for ENE RGB RAM modules..."
+							col := colMuted
+							if st.RAM.Connected {
+								addrs := make([]string, 0, len(st.RAM.Sticks))
+								for _, s := range st.RAM.Sticks {
+									addrs = append(addrs, fmt.Sprintf("0x%02X (%s, %d LEDs)", s.Address, s.Version, s.LEDCount))
+								}
+								status = fmt.Sprintf("ENE DRAM (%d LEDs): %s", st.RAM.TotalLEDs, strings.Join(addrs, ", "))
+								if cfg.RGB.SyncRAM {
+									col = colGreen
+								}
+							} else if st.RAM.LastError != "" {
+								status = "Not detected: " + st.RAM.LastError
+								col = colAmber
+							}
+							return layout.Inset{Left: unit.Dp(26), Top: unit.Dp(2), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								l := material.Caption(th, status)
+								l.Color = col
+								return l.Layout(gtx)
+							})
+						}),
+
+						// Corsair Commander CORE detected LEDs
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							l := material.Caption(th, fmt.Sprintf("Corsair Commander CORE (%d LEDs total)", st.Hardware.TotalLEDs))
+							l.Font.Weight = font.SemiBold
+							l.Color = colText
+							return l.Layout(gtx)
+						}),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 					}
 					for _, led := range st.Hardware.LEDs {
 						if !led.Connected {
