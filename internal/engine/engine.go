@@ -13,6 +13,7 @@ import (
 	"github.com/Samma3ll/corsair-lite/internal/eneram"
 	"github.com/Samma3ll/corsair-lite/internal/gpu"
 	"github.com/Samma3ll/corsair-lite/internal/msi"
+	"github.com/Samma3ll/corsair-lite/internal/perf"
 	"github.com/Samma3ll/corsair-lite/internal/psu"
 )
 
@@ -26,6 +27,7 @@ type State struct {
 	Hardware  corsair.Snapshot
 	CPU       cpu.Snapshot
 	PSU       psu.Snapshot
+	Perf      perf.Snapshot
 	GPU       gpu.Snapshot
 	FanDriver string
 	MSI       msi.Snapshot
@@ -36,6 +38,7 @@ type State struct {
 
 // Engine manages the Commander CORE lifecycle, cooling loop, synced RGB loops (Corsair, MSI MB, ENE RAM), and config persistence.
 type Engine struct {
+	saveMu        sync.Mutex
 	mu            sync.RWMutex
 	ctrl          *corsair.Controller
 	gpuMon        *gpu.Monitor
@@ -45,6 +48,8 @@ type Engine struct {
 	snap          corsair.Snapshot
 	cpuSnap       cpu.Snapshot
 	psuSnap       psu.Snapshot
+	perfSnap      perf.Snapshot
+	history       History
 	gpuSnap       gpu.Snapshot
 	lastGPUTry    time.Time
 	smoothGPUTemp float64
@@ -110,6 +115,7 @@ func (e *Engine) State() State {
 		Hardware:  e.snap,
 		CPU:       e.cpuSnap,
 		PSU:       e.psuSnap,
+		Perf:      e.perfSnap,
 		GPU:       e.gpuSnap,
 		FanDriver: e.fanDriver,
 		MSI:       e.msiSnap,
@@ -121,6 +127,21 @@ func (e *Engine) State() State {
 
 // UpdateConfig mutates the configuration safely, persists it, and wakes the cooling & RGB workers.
 func (e *Engine) UpdateConfig(mutator func(*config.Config)) {
+	e.saveConfig(mutator)
+	e.wakeSpeed()
+	e.wakeRGB()
+	e.notify()
+}
+
+// Changing a graph or hiding a sensor should never reapply hardware settings.
+func (e *Engine) UpdateDashboard(mutator func(*config.DashboardConfig)) {
+	e.saveConfig(func(c *config.Config) { mutator(&c.Dashboard) })
+	e.notify()
+}
+
+func (e *Engine) saveConfig(mutator func(*config.Config)) {
+	e.saveMu.Lock()
+	defer e.saveMu.Unlock()
 	e.mu.Lock()
 	mutator(&e.cfg)
 	e.cfg.Normalize()
@@ -132,10 +153,6 @@ func (e *Engine) UpdateConfig(mutator func(*config.Config)) {
 		e.savedAt = time.Now()
 		e.mu.Unlock()
 	}
-
-	e.wakeSpeed()
-	e.wakeRGB()
-	e.notify()
 }
 
 func (e *Engine) wakeSpeed() {
@@ -548,11 +565,8 @@ func computeTargets(snap corsair.Snapshot, gpuSnap gpu.Snapshot, effectiveGPUTem
 			} else if cfg.SyncFans {
 				duty = cfg.FanDuties[0]
 			} else {
-				fanIdx := f.Index - 1
-				if fanIdx < 0 {
-					fanIdx = 0
-				}
-				if fanIdx < len(cfg.FanDuties) {
+				fanIdx := snap.FanSlot(f.Index)
+				if fanIdx >= 0 && fanIdx < len(cfg.FanDuties) {
 					duty = cfg.FanDuties[fanIdx]
 				} else {
 					duty = cfg.FanDuties[0]
@@ -846,6 +860,11 @@ func renderUniformColor(r config.RGBConfig, snap corsair.Snapshot, elapsedSec fl
 	default:
 		return scaleColor(r.Color, bright)
 	}
+}
+
+// Preview uses the same color mapping as the hardware workers.
+func Preview(st State, count int, now time.Time) []corsair.RGB {
+	return renderPalette(st.Config.RGB, st.Hardware, count, float64(now.UnixMilli())/1000)
 }
 
 func renderPalette(r config.RGBConfig, snap corsair.Snapshot, n int, elapsedSec float64) []corsair.RGB {

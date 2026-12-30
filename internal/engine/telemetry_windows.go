@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Samma3ll/corsair-lite/internal/cpu"
+	"github.com/Samma3ll/corsair-lite/internal/perf"
 	"github.com/Samma3ll/corsair-lite/internal/psu"
 )
 
@@ -57,18 +58,18 @@ func (e *Engine) telemetryLoop() {
 	power := sensor[psu.Snapshot]{open: func() (monitor[psu.Snapshot], error) { return psu.Open() }}
 	defer processor.close()
 	defer power.close()
+	var system perf.Monitor
 	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		now := time.Now()
 		c, p := processor.sample(now), power.sample(now)
+		counters := system.Poll(now)
 		e.mu.Lock()
-		changed := e.cpuSnap != c || e.psuSnap != p
-		e.cpuSnap, e.psuSnap = c, p
+		e.cpuSnap, e.psuSnap, e.perfSnap = c, p, counters
 		e.mu.Unlock()
-		if changed {
-			e.notify()
-		}
+		e.history.Record(time.Now(), e.State().Readings())
+		e.notify()
 		select {
 		case <-e.stopCh:
 			return

@@ -21,11 +21,16 @@ const (
 
 // Snapshot is an immutable point-in-time view of GPU temperature telemetry.
 type Snapshot struct {
-	Available bool
-	Name      string
-	TempC     float64
-	Count     int
-	LastError string
+	Available                                   bool
+	Name                                        string
+	TempC                                       float64
+	Count                                       int
+	LastError                                   string
+	Load, ClockMHz, FanRPM, FanPercent          uint32
+	HasLoad, HasClock, HasFanRPM, HasFanPercent bool
+	MemoryUsed, MemoryTotal                     uint64
+	PowerW                                      float64
+	HasPower                                    bool
 }
 
 type nvmlDevice struct {
@@ -41,8 +46,9 @@ type Monitor struct {
 	closed  bool
 	devices []nvmlDevice
 
-	procShutdown *windows.LazyProc
-	procGetTemp  *windows.LazyProc
+	procShutdown                         *windows.LazyProc
+	procGetTemp                          *windows.LazyProc
+	util, memory, power, clock, fan, rpm *windows.LazyProc
 }
 
 // Open locates nvml.dll, initializes NVML, and enumerates installed NVIDIA GPUs.
@@ -109,6 +115,12 @@ func Open() (*Monitor, error) {
 		devices:      devices,
 		procShutdown: procShutdown,
 		procGetTemp:  procTemp,
+		util:         findProc(dll, "nvmlDeviceGetUtilizationRates"),
+		memory:       findProc(dll, "nvmlDeviceGetMemoryInfo"),
+		power:        findProc(dll, "nvmlDeviceGetPowerUsage"),
+		clock:        findProc(dll, "nvmlDeviceGetClockInfo"),
+		fan:          findProc(dll, "nvmlDeviceGetFanSpeed"),
+		rpm:          findProc(dll, "nvmlDeviceGetFanSpeedRPM"),
 	}, nil
 }
 
@@ -122,10 +134,11 @@ func (m *Monitor) Poll() (Snapshot, error) {
 	}
 
 	var (
-		found   bool
-		maxTemp float64
-		hotName string
-		lastErr error
+		found     bool
+		maxTemp   float64
+		hotName   string
+		hotHandle uintptr
+		lastErr   error
 	)
 
 	for _, dev := range m.devices {
@@ -144,6 +157,7 @@ func (m *Monitor) Poll() (Snapshot, error) {
 			found = true
 			maxTemp = t
 			hotName = dev.name
+			hotHandle = dev.handle
 		}
 	}
 
@@ -157,12 +171,52 @@ func (m *Monitor) Poll() (Snapshot, error) {
 		}, lastErr
 	}
 
-	return Snapshot{
+	s := Snapshot{
 		Available: true,
 		Name:      hotName,
 		TempC:     maxTemp,
 		Count:     len(m.devices),
-	}, nil
+	}
+	m.performance(hotHandle, &s)
+	return s, nil
+}
+
+// Keep optional counters on the same adapter as the reported temperature.
+// Unsupported queries must not disable temperature-based fan control.
+func (m *Monitor) performance(h uintptr, s *Snapshot) {
+	var rates struct{ GPU, Memory uint32 }
+	var mem struct{ Total, Free, Used uint64 }
+	var mw uint32
+	// nvmlFanSpeedInfo_v1_t, fan index zero
+	speed := struct{ Version, Index, RPM uint32 }{Version: 1<<24 | 12}
+	if m.util != nil {
+		if r, _, _ := m.util.Call(h, uintptr(unsafe.Pointer(&rates))); r == 0 && rates.GPU <= 100 {
+			s.Load, s.HasLoad = rates.GPU, true
+		}
+	}
+	if m.memory != nil {
+		if r, _, _ := m.memory.Call(h, uintptr(unsafe.Pointer(&mem))); r == 0 && mem.Used <= mem.Total {
+			s.MemoryUsed, s.MemoryTotal = mem.Used, mem.Total
+		}
+	}
+	if m.power != nil {
+		if r, _, _ := m.power.Call(h, uintptr(unsafe.Pointer(&mw))); r == 0 {
+			s.PowerW, s.HasPower = float64(mw)/1000, true
+		}
+	}
+	if m.clock != nil {
+		r, _, _ := m.clock.Call(h, 0, uintptr(unsafe.Pointer(&s.ClockMHz)))
+		s.HasClock = r == 0
+	}
+	if m.fan != nil {
+		r, _, _ := m.fan.Call(h, uintptr(unsafe.Pointer(&s.FanPercent)))
+		s.HasFanPercent = r == 0
+	}
+	if m.rpm != nil {
+		if r, _, _ := m.rpm.Call(h, uintptr(unsafe.Pointer(&speed))); r == 0 {
+			s.FanRPM, s.HasFanRPM = speed.RPM, true
+		}
+	}
 }
 
 // Close shuts down the NVML session cleanly.
@@ -189,7 +243,7 @@ func loadNVML() (*windows.LazyDLL, error) {
 
 	var lastErr error
 	for _, path := range candidates {
-		dll := windows.NewLazyDLL(path)
+		dll := windows.NewLazySystemDLL(path)
 		if err := dll.Load(); err == nil {
 			return dll, nil
 		} else {

@@ -4,13 +4,29 @@ A lightweight, **100% pure-Go** (`CGO_ENABLED=0`) Windows system tray applicatio
 
 Controls your **AIO pump**, **connected PWM fans**, **coolant temperature curves**, and **RGB LEDs** from a single tiny binary using one serialized USB HID connection—eliminating the USB conflicts that happen when combining separate fan and RGB tools.
 
+## Orbit dashboard
+
+![Orbit dashboard rendered by Gio with sample readings](docs/orbit.png)
+
+Orbit opens on **Dashboard**. Pick 1, 5, 15 or 60 minutes to view temperature and power history. The charts expand as samples arrive, up to the selected window. Each bar shows the average for one time interval. Hover to inspect it. Min and max use the original readings, and gaps indicate missing data. History stays in memory while the app runs in the tray and resets on exit.
+
+Use the sliders icon beside the time ranges to hide sensors or reorder them within each section. **Reset** restores the original arrangement. The selected time window and layout are saved automatically.
+
+- **Temperatures** shows coolant, Ryzen CPU and NVIDIA GPU readings. Scroll down for chiplets, NVMe drives, PSU sensors and the external probe where available.
+- **Cooling performance** shows pump and fan RPM. Colored rings represent commanded duty where available. Select the profile beside the heading to open Cooling.
+- **System usage** shows CPU and GPU load, graphics clock, RAM and VRAM use. **Power** shows GPU board power and total PSU DC output. The GPU is part of the PSU total.
+
+Sensors appear when detected. System counters use Windows APIs, GPU readings use the NVIDIA driver's NVML library and NVMe temperatures use the Windows storage API. Most counters update every 1.5 seconds. Drive temperatures refresh about every 10 seconds.
+
+**Cooling** contains automatic curves and manual pump and fan sliders. **RGB lighting** previews the selected effect and controls device sync. **Settings** lists connected hardware and includes start-minimized and quit controls. Closing the window keeps the workers running. Quitting restores hardware mode.
+
 ## Features
 
 - **Pure Go, Zero CGO:** Compiles cleanly on Windows with `CGO_ENABLED=0` using native Win32 HID (`setupapi.dll` + `hid.dll`), native Win32 System Tray (`Shell_NotifyIconW`), and [Gio](https://gioui.org) Direct3D 11 UI.
 - **Zero-GPU Background Mode:** Closing the control panel destroys the D3D window completely and minimizes to the system tray while cooling curves and RGB continue running quietly.
 - **Cooling & Safety:**
   - Live coolant temperature, NVIDIA GPU temperature (via pure-Go `nvml.dll`), pump RPM, and per-fan RPM telemetry.
-  - Optional Ryzen CPU and Corsair RM650i readings in **Cooling & Pump** and the tray tooltip. These sensors run independently of the cooling loop and never change fan or pump targets.
+  - Optional Ryzen CPU and Corsair RM650i readings on the dashboard and in the tray tooltip. These sensors run independently of the cooling loop and never change fan or pump targets.
   - Built-in coolant and GPU fan curves (**Quiet**, **Balanced**, **Performance**) plus **Manual** mode (sync all fans or control individually).
   - Fans can ramp on the higher of **Coolant** and **GPU** curves (`max(coolant, gpu)`) with asymmetric GPU smoothing so fans respond quickly under load without hunting, while the AIO pump stays driven by coolant temp.
   - Hard **50% minimum pump duty safety floor** and automatic **100% thermal emergency ramp** at 48°C coolant (and 88°C GPU for fans when GPU ramping is enabled).

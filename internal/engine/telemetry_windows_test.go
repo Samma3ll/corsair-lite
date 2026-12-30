@@ -62,8 +62,15 @@ func TestLiveTelemetry(t *testing.T) {
 	go e.telemetryLoop()
 	defer e.Stop()
 	for i := 0; i < 5; i++ {
+		e.pollGPU()
 		time.Sleep(1600 * time.Millisecond)
 		st := e.State()
+		if i == 4 {
+			t.Logf("System %+v, NVIDIA %+v", st.Perf, st.GPU)
+			if !st.Perf.HasCPU || st.Perf.RAMTotal == 0 || e.Trend("cpu", time.Minute).Samples < 3 {
+				t.Fatal("expected system counters and CPU history")
+			}
+		}
 		if !st.CPU.Available || !st.PSU.Available {
 			t.Fatalf("sensor unavailable: %+v %+v", st.CPU, st.PSU)
 		}

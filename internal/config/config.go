@@ -47,18 +47,29 @@ type RGBConfig struct {
 
 // Config is the full persisted application configuration.
 type Config struct {
-	CoolingPreset  string    `json:"cooling_preset"`
-	FanTempSource  string    `json:"fan_temp_source"`
-	PumpDuty       uint8     `json:"pump_duty"`
-	SyncFans       bool      `json:"sync_fans"`
-	FanDuties      [6]uint8  `json:"fan_duties"`
-	RGB            RGBConfig `json:"rgb"`
-	StartMinimized bool      `json:"start_minimized"`
+	Dashboard      DashboardConfig `json:"dashboard"`
+	CoolingPreset  string          `json:"cooling_preset"`
+	FanTempSource  string          `json:"fan_temp_source"`
+	PumpDuty       uint8           `json:"pump_duty"`
+	SyncFans       bool            `json:"sync_fans"`
+	FanDuties      [6]uint8        `json:"fan_duties"`
+	RGB            RGBConfig       `json:"rgb"`
+	StartMinimized bool            `json:"start_minimized"`
+}
+
+// Dashboard preferences use stable sensor keys so unplugging a device
+// doesn't rearrange the remaining cards. Replace slices rather than editing
+// their contents in place, since snapshots may still reference them.
+type DashboardConfig struct {
+	Minutes int      `json:"minutes"`
+	Hidden  []string `json:"hidden,omitempty"`
+	Order   []string `json:"order,omitempty"`
 }
 
 // Default returns safe, balanced out-of-the-box settings.
 func Default() Config {
 	return Config{
+		Dashboard:     DashboardConfig{Minutes: 5},
 		CoolingPreset: PresetBalanced,
 		FanTempSource: FanSourceCoolantGPU,
 		PumpDuty:      75,
@@ -223,6 +234,11 @@ func Load() Config {
 
 // Normalize clamps fields to valid safe ranges.
 func (c *Config) Normalize() {
+	switch c.Dashboard.Minutes {
+	case 1, 5, 15, 60:
+	default:
+		c.Dashboard.Minutes = 5
+	}
 	switch c.CoolingPreset {
 	case PresetQuiet, PresetBalanced, PresetPerformance, PresetManual:
 	default:
