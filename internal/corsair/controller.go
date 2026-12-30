@@ -14,12 +14,12 @@ import (
 )
 
 const (
-	VendorID              uint16 = 0x1B1C
-	PIDCommanderCore      uint16 = 0x0C1C
-	PIDCommanderCoreXT    uint16 = 0x0C2A
-	PIDCommanderCoreST    uint16 = 0x0C32
-	MinSafePumpDuty       uint8  = 50
-	defaultHIDTimeout            = 1000 * time.Millisecond
+	VendorID           uint16 = 0x1B1C
+	PIDCommanderCore   uint16 = 0x0C1C
+	PIDCommanderCoreXT uint16 = 0x0C2A
+	PIDCommanderCoreST uint16 = 0x0C32
+	MinSafePumpDuty    uint8  = 50
+	defaultHIDTimeout         = 1000 * time.Millisecond
 )
 
 var (
@@ -113,6 +113,15 @@ type Snapshot struct {
 	TotalLEDs    int
 	LastUpdated  time.Time
 	LastError    string
+}
+
+// FanSlot maps a hardware channel to a manual duty setting. CORE XT has
+// no pump on channel zero, so its first fan starts at zero.
+func (s Snapshot) FanSlot(index int) int {
+	if len(s.Fans) > 0 && s.Fans[0].IsPump {
+		index--
+	}
+	return index
 }
 
 // Controller owns exclusive serialized access to a Corsair Commander CORE USB HID device.

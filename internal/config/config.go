@@ -12,6 +12,9 @@ const (
 	PresetPerformance = "performance"
 	PresetManual      = "manual"
 
+	FanSourceCoolant    = "coolant"
+	FanSourceCoolantGPU = "coolant_gpu"
+
 	RGBModeStatic    = "static"
 	RGBModeBreathing = "breathing"
 	RGBModeRainbow   = "rainbow"
@@ -19,7 +22,7 @@ const (
 	RGBModeOff       = "off"
 )
 
-// CurvePoint maps a coolant temperature (°C) to a PWM duty percentage (0..100).
+// CurvePoint maps a temperature (°C) to a PWM duty percentage (0..100).
 type CurvePoint struct {
 	TempC float64 `json:"temp_c"`
 	Duty  uint8   `json:"duty"`
@@ -44,18 +47,31 @@ type RGBConfig struct {
 
 // Config is the full persisted application configuration.
 type Config struct {
-	CoolingPreset  string    `json:"cooling_preset"`
-	PumpDuty       uint8     `json:"pump_duty"`
-	SyncFans       bool      `json:"sync_fans"`
-	FanDuties      [6]uint8  `json:"fan_duties"`
-	RGB            RGBConfig `json:"rgb"`
-	StartMinimized bool      `json:"start_minimized"`
+	Dashboard      DashboardConfig `json:"dashboard"`
+	CoolingPreset  string          `json:"cooling_preset"`
+	FanTempSource  string          `json:"fan_temp_source"`
+	PumpDuty       uint8           `json:"pump_duty"`
+	SyncFans       bool            `json:"sync_fans"`
+	FanDuties      [6]uint8        `json:"fan_duties"`
+	RGB            RGBConfig       `json:"rgb"`
+	StartMinimized bool            `json:"start_minimized"`
+}
+
+// Dashboard preferences use stable sensor keys so unplugging a device
+// doesn't rearrange the remaining cards. Replace slices rather than editing
+// their contents in place, since snapshots may still reference them.
+type DashboardConfig struct {
+	Minutes int      `json:"minutes"`
+	Hidden  []string `json:"hidden,omitempty"`
+	Order   []string `json:"order,omitempty"`
 }
 
 // Default returns safe, balanced out-of-the-box settings.
 func Default() Config {
 	return Config{
+		Dashboard:     DashboardConfig{Minutes: 5},
 		CoolingPreset: PresetBalanced,
+		FanTempSource: FanSourceCoolantGPU,
 		PumpDuty:      75,
 		SyncFans:      true,
 		FanDuties:     [6]uint8{45, 45, 45, 45, 45, 45},
@@ -129,6 +145,37 @@ func FanCurve(preset string) []CurvePoint {
 	}
 }
 
+// GPUFanCurve returns the GPU-core-temperature curve for radiator/case fans under a preset.
+// Idle temperatures (<= 45°C) stay at the preset floor so 0-RPM GPUs remain quiet at idle,
+// while gaming loads (55°C–80°C) smoothly ramp case airflow.
+func GPUFanCurve(preset string) []CurvePoint {
+	switch preset {
+	case PresetQuiet:
+		return []CurvePoint{
+			{TempC: 45, Duty: 25},
+			{TempC: 58, Duty: 35},
+			{TempC: 68, Duty: 55},
+			{TempC: 76, Duty: 80},
+			{TempC: 83, Duty: 100},
+		}
+	case PresetPerformance:
+		return []CurvePoint{
+			{TempC: 40, Duty: 55},
+			{TempC: 52, Duty: 70},
+			{TempC: 64, Duty: 85},
+			{TempC: 74, Duty: 100},
+		}
+	default: // Balanced
+		return []CurvePoint{
+			{TempC: 45, Duty: 35},
+			{TempC: 55, Duty: 45},
+			{TempC: 65, Duty: 65},
+			{TempC: 74, Duty: 85},
+			{TempC: 80, Duty: 100},
+		}
+	}
+}
+
 // EvaluateCurve linearly interpolates PWM duty for tempC along sorted CurvePoints.
 func EvaluateCurve(points []CurvePoint, tempC float64) uint8 {
 	if len(points) == 0 {
@@ -187,10 +234,20 @@ func Load() Config {
 
 // Normalize clamps fields to valid safe ranges.
 func (c *Config) Normalize() {
+	switch c.Dashboard.Minutes {
+	case 1, 5, 15, 60:
+	default:
+		c.Dashboard.Minutes = 5
+	}
 	switch c.CoolingPreset {
 	case PresetQuiet, PresetBalanced, PresetPerformance, PresetManual:
 	default:
 		c.CoolingPreset = PresetBalanced
+	}
+	switch c.FanTempSource {
+	case FanSourceCoolant, FanSourceCoolantGPU:
+	default:
+		c.FanTempSource = FanSourceCoolantGPU
 	}
 	if c.PumpDuty < 50 {
 		c.PumpDuty = 50

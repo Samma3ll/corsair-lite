@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -23,25 +24,25 @@ var (
 	modShell32  = windows.NewLazySystemDLL("shell32.dll")
 	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procRegisterClassExW        = modUser32.NewProc("RegisterClassExW")
-	procCreateWindowExW         = modUser32.NewProc("CreateWindowExW")
-	procDefWindowProcW          = modUser32.NewProc("DefWindowProcW")
-	procGetMessageW             = modUser32.NewProc("GetMessageW")
-	procTranslateMessage        = modUser32.NewProc("TranslateMessage")
-	procDispatchMessageW        = modUser32.NewProc("DispatchMessageW")
-	procPostMessageW            = modUser32.NewProc("PostMessageW")
-	procPostQuitMessage         = modUser32.NewProc("PostQuitMessage")
-	procDestroyWindow           = modUser32.NewProc("DestroyWindow")
-	procCreatePopupMenu         = modUser32.NewProc("CreatePopupMenu")
-	procAppendMenuW             = modUser32.NewProc("AppendMenuW")
-	procDestroyMenu             = modUser32.NewProc("DestroyMenu")
-	procTrackPopupMenu          = modUser32.NewProc("TrackPopupMenu")
-	procSetForegroundWindow     = modUser32.NewProc("SetForegroundWindow")
-	procGetCursorPos            = modUser32.NewProc("GetCursorPos")
+	procRegisterClassExW         = modUser32.NewProc("RegisterClassExW")
+	procCreateWindowExW          = modUser32.NewProc("CreateWindowExW")
+	procDefWindowProcW           = modUser32.NewProc("DefWindowProcW")
+	procGetMessageW              = modUser32.NewProc("GetMessageW")
+	procTranslateMessage         = modUser32.NewProc("TranslateMessage")
+	procDispatchMessageW         = modUser32.NewProc("DispatchMessageW")
+	procPostMessageW             = modUser32.NewProc("PostMessageW")
+	procPostQuitMessage          = modUser32.NewProc("PostQuitMessage")
+	procDestroyWindow            = modUser32.NewProc("DestroyWindow")
+	procCreatePopupMenu          = modUser32.NewProc("CreatePopupMenu")
+	procAppendMenuW              = modUser32.NewProc("AppendMenuW")
+	procDestroyMenu              = modUser32.NewProc("DestroyMenu")
+	procTrackPopupMenu           = modUser32.NewProc("TrackPopupMenu")
+	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
+	procGetCursorPos             = modUser32.NewProc("GetCursorPos")
 	procCreateIconFromResourceEx = modUser32.NewProc("CreateIconFromResourceEx")
-	procDestroyIcon             = modUser32.NewProc("DestroyIcon")
-	procShellNotifyIconW        = modShell32.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW        = modKernel32.NewProc("GetModuleHandleW")
+	procDestroyIcon              = modUser32.NewProc("DestroyIcon")
+	procShellNotifyIconW         = modShell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW         = modKernel32.NewProc("GetModuleHandleW")
 )
 
 const (
@@ -349,13 +350,27 @@ func (t *Tray) showContextMenu(hwnd uintptr) {
 				break
 			}
 		}
-		if st.Hardware.HasCoolant {
+		if st.Hardware.HasCoolant && st.GPU.Available {
+			statusText = fmt.Sprintf("%s  •  %.1f°C  •  GPU %.0f°C  •  Pump %d RPM", st.Hardware.AIOType, st.Hardware.CoolantTempC, st.GPU.TempC, pumpRPM)
+		} else if st.Hardware.HasCoolant {
 			statusText = fmt.Sprintf("%s  •  %.1f°C  •  Pump %d RPM", st.Hardware.AIOType, st.Hardware.CoolantTempC, pumpRPM)
+		} else if st.GPU.Available {
+			statusText = fmt.Sprintf("%s  •  GPU %.0f°C  •  Pump %d RPM", st.Hardware.AIOType, st.GPU.TempC, pumpRPM)
 		} else {
 			statusText = fmt.Sprintf("%s  •  Pump %d RPM", st.Hardware.AIOType, pumpRPM)
 		}
 	}
 	appendMenuItem(menu, mfString|mfDisabled|mfGrayed, 0, statusText)
+	if st.CPU.Available || st.PSU.Available {
+		var extra []string
+		if st.CPU.Available {
+			extra = append(extra, fmt.Sprintf("CPU %.1f°C", st.CPU.TempC))
+		}
+		if st.PSU.Available {
+			extra = append(extra, fmt.Sprintf("PSU output %.0f W", st.PSU.OutputW))
+		}
+		appendMenuItem(menu, mfString|mfDisabled|mfGrayed, 0, strings.Join(extra, "  •  "))
+	}
 	appendMenuItem(menu, mfSeparator, 0, "")
 
 	toggleLabel := "Open Control Panel"
@@ -466,19 +481,19 @@ func copyUTF16(dst []uint16, s string) {
 	copy(dst, u16)
 }
 
-// createTrayIcon synthesizes a crisp 32x32 BGRA icon (dark badge + cyan 3-blade cooling emblem) in memory.
+// createTrayIcon synthesizes a crisp 32x32 BGRA icon (dark badge + lavender 3-blade cooling emblem) in memory.
 func createTrayIcon() uintptr {
 	const w, h = 32, 32
 
 	var buf bytes.Buffer
 	// BITMAPINFOHEADER (40 bytes) — height is 2*h for XOR+AND masks in ICO/DIB format
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(40))     // biSize
-	_ = binary.Write(&buf, binary.LittleEndian, int32(w))       // biWidth
-	_ = binary.Write(&buf, binary.LittleEndian, int32(h*2))     // biHeight
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))      // biPlanes
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(32))     // biBitCount
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))      // biCompression (BI_RGB)
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(w*h*4))  // biSizeImage
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(40))    // biSize
+	_ = binary.Write(&buf, binary.LittleEndian, int32(w))      // biWidth
+	_ = binary.Write(&buf, binary.LittleEndian, int32(h*2))    // biHeight
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))     // biPlanes
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(32))    // biBitCount
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))     // biCompression (BI_RGB)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(w*h*4)) // biSizeImage
 	_ = binary.Write(&buf, binary.LittleEndian, int32(0))
 	_ = binary.Write(&buf, binary.LittleEndian, int32(0))
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
@@ -494,20 +509,20 @@ func createTrayIcon() uintptr {
 
 			var rr, gg, bb, aa uint8
 			if r <= 14.8 {
-				// Dark slate circular badge
-				rr, gg, bb, aa = 16, 22, 34, 255
-				// Outer glowing cyan ring
+				// Orbit background
+				rr, gg, bb, aa = 23, 20, 32, 255
+				// Lavender ring
 				if r >= 12.2 && r <= 14.5 {
-					rr, gg, bb, aa = 0, 212, 255, 255
+					rr, gg, bb, aa = 194, 168, 255, 255
 				} else if r <= 3.0 {
 					// Center hub
-					rr, gg, bb, aa = 220, 248, 255, 255
+					rr, gg, bb, aa = 247, 244, 255, 255
 				} else if r > 3.0 && r < 11.4 {
 					// 3 curved fan blades
 					angle := math.Atan2(dy, dx) + r*0.11
 					blade := math.Sin(angle * 3.0)
 					if blade > 0.32 {
-						rr, gg, bb, aa = 0, 200, 250, 255
+						rr, gg, bb, aa = 255, 174, 189, 255
 					}
 				}
 			}

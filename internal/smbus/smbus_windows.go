@@ -8,14 +8,13 @@ import (
 	"fmt"
 	"sync"
 	"time"
-	"unsafe"
 
+	"github.com/Samma3ll/corsair-lite/internal/winring0"
 	"golang.org/x/sys/windows"
 )
 
 // WinRing0 IOCTL codes (OpenLibSys OlsIoctl.h, OLS_TYPE = 40000 = 0x9C40).
 const (
-	ioctlOlsGetDriverVersion = 0x9C402000 // CTL_CODE(40000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 	ioctlOlsReadIOPortByte   = 0x9C4060CC // CTL_CODE(40000, 0x833, METHOD_BUFFERED, FILE_READ_ACCESS)
 	ioctlOlsWriteIOPortByte  = 0x9C40A0D8 // CTL_CODE(40000, 0x836, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 )
@@ -59,36 +58,9 @@ type WinRing0 struct {
 
 // OpenWinRing0 opens \\.\WinRing0_1_2_0 and validates it responds to GetDriverVersion.
 func OpenWinRing0() (*WinRing0, error) {
-	pathPtr, err := windows.UTF16PtrFromString(`\\.\WinRing0_1_2_0`)
+	h, err := winring0.Open()
 	if err != nil {
 		return nil, err
-	}
-	h, err := windows.CreateFile(
-		pathPtr,
-		windows.GENERIC_READ|windows.GENERIC_WRITE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
-		nil,
-		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
-		0,
-	)
-	if err != nil || h == windows.InvalidHandle {
-		return nil, fmt.Errorf("open WinRing0 driver (\\\\.\\WinRing0_1_2_0): %w", err)
-	}
-
-	var ver uint32
-	var returned uint32
-	err = windows.DeviceIoControl(
-		h,
-		ioctlOlsGetDriverVersion,
-		nil, 0,
-		(*byte)(unsafe.Pointer(&ver)), uint32(unsafe.Sizeof(ver)),
-		&returned,
-		nil,
-	)
-	if err != nil {
-		_ = windows.CloseHandle(h)
-		return nil, fmt.Errorf("WinRing0 GetDriverVersion failed: %w", err)
 	}
 
 	// Best-effort acquire handle to the standard Windows cross-app SMBus mutex
