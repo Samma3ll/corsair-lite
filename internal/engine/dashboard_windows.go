@@ -84,10 +84,10 @@ func (s State) Readings() []Reading {
 		fan("psu-fan", "PSU fan", p.FanRPM, -1)
 	}
 	if s.Perf.HasCPU {
-		load("cpu-load", "CPU load", s.Perf.CPUPercent, "")
+		load("cpu-load", "CPU load", s.Perf.CPUPercent, "All cores")
 	}
 	if g.Available && g.HasLoad {
-		detail := ""
+		detail := "Clock unavailable"
 		if g.HasClock {
 			detail = fmt.Sprintf("%d MHz", g.ClockMHz)
 		}

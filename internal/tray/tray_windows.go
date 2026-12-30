@@ -364,12 +364,12 @@ func (t *Tray) showContextMenu(hwnd uintptr) {
 	if st.CPU.Available || st.PSU.Available {
 		var extra []string
 		if st.CPU.Available {
-			extra = append(extra, fmt.Sprintf("CPU %.1f?C", st.CPU.TempC))
+			extra = append(extra, fmt.Sprintf("CPU %.1f°C", st.CPU.TempC))
 		}
 		if st.PSU.Available {
 			extra = append(extra, fmt.Sprintf("PSU output %.0f W", st.PSU.OutputW))
 		}
-		appendMenuItem(menu, mfString|mfDisabled|mfGrayed, 0, strings.Join(extra, "  ?  "))
+		appendMenuItem(menu, mfString|mfDisabled|mfGrayed, 0, strings.Join(extra, "  •  "))
 	}
 	appendMenuItem(menu, mfSeparator, 0, "")
 

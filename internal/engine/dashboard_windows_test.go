@@ -49,6 +49,22 @@ func TestBoundedHistory(t *testing.T) {
 	}
 }
 
+func TestLoadDetails(t *testing.T) {
+	var s State
+	s.Perf.HasCPU = true
+	s.GPU = gpu.Snapshot{Available: true, HasLoad: true, ClockMHz: 2120}
+	for hasClock, want := range map[bool]string{false: "Clock unavailable", true: "2120 MHz"} {
+		s.GPU.HasClock = hasClock
+		details := make(map[string]string)
+		for _, r := range s.Readings() {
+			details[r.Key] = r.Detail
+		}
+		if details["cpu-load"] != "All cores" || details["gpu-load"] != want {
+			t.Errorf("HasClock=%t: unexpected load details %v", hasClock, details)
+		}
+	}
+}
+
 func TestSensorVisibility(t *testing.T) {
 	s := State{Hardware: sampleCorsairSnap(33)}
 	s.GPU = gpu.Snapshot{Available: true, TempC: 59, HasFanRPM: true, FanRPM: 0}

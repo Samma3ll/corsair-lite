@@ -2,6 +2,17 @@ package config
 
 import "testing"
 
+func TestDashboardMinutes(t *testing.T) {
+	for minutes, want := range map[int]int{-1: 5, 0: 5, 1: 1, 2: 5, 5: 5, 15: 15, 60: 60, 61: 5} {
+		cfg := Default()
+		cfg.Dashboard.Minutes = minutes
+		cfg.Normalize()
+		if got := cfg.Dashboard.Minutes; got != want {
+			t.Errorf("normalized %d minutes to %d, want %d", minutes, got, want)
+		}
+	}
+}
+
 func TestEvaluateCurve(t *testing.T) {
 	pts := []CurvePoint{
 		{TempC: 25, Duty: 30},

@@ -2,7 +2,27 @@
 
 package psu
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Samma3ll/corsair-lite/internal/hidwin"
+)
+
+func TestSelectInterface(t *testing.T) {
+	devices := []hidwin.DeviceInfo{
+		{InputReportByteLength: 8, OutputReportByteLength: 65},
+		{InputReportByteLength: 65, OutputReportByteLength: 8},
+		{Path: "psu", InputReportByteLength: 65, OutputReportByteLength: 65},
+	}
+	for i := 0; i < len(devices); i++ {
+		if _, err := selectInterface(devices[:i]); err == nil {
+			t.Fatalf("accepted list without compatible interface: %v", devices[:i])
+		}
+	}
+	if got, err := selectInterface(devices); err != nil || got.Path != "psu" {
+		t.Fatalf("missed compatible interface: %v, %v", got, err)
+	}
+}
 
 func TestLinear11(t *testing.T) {
 	for raw, want := range map[uint16]float64{

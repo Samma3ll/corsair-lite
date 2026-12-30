@@ -52,31 +52,38 @@ func slider(th *material.Theme, name, value string, b *widget.Float, c ink) W {
 }
 func percent(v uint8) string { return fmt.Sprintf("%d%%", v) }
 
+func gpuRampDetail(manual, enabled, available bool) string {
+	switch {
+	case !enabled:
+		return "GPU temperature does not affect fan speeds."
+	case manual && !available:
+		return "GPU sensor unavailable. Only the coolant safety limit applies."
+	case !available:
+		return "GPU sensor unavailable. Fans follow coolant temperature."
+	case manual:
+		return "The GPU safety limit still applies in manual mode."
+	default:
+		return "Fans follow the higher of the coolant and GPU curves."
+	}
+}
+
 func coolingPage(th *material.Theme, st engine.State, v *viewState) W {
 	cfg := st.Config
 	h := st.Hardware
 	manual := cfg.CoolingPreset == config.PresetManual
 	controls := []W{title(th, "Cooling profile"), options(th, v.presetBtns[:], []string{"Quiet", "Balanced", "Performance", "Manual"}, []string{config.PresetQuiet, config.PresetBalanced, config.PresetPerformance, config.PresetManual}, cfg.CoolingPreset)}
-	driver := "Fans follow the higher of the coolant and GPU curves."
-	if !st.GPU.Available {
-		driver = "GPU sensor unavailable. Fans follow coolant temperature."
-	}
-	if manual {
-		driver = "The GPU safety limit still applies in manual mode."
-	}
-	if cfg.FanTempSource == config.FanSourceCoolant {
-		driver = "GPU temperature does not affect fan speeds."
-	}
+	rampGPU := cfg.FanTempSource == config.FanSourceCoolantGPU
+	driver := gpuRampDetail(manual, rampGPU, st.GPU.Available)
 	controls = append(controls, toggle(th, "Ramp fans on GPU temperature", driver, &v.chkRampGPU))
 	if !manual {
 		curves := []W{curve(th, st, false)}
-		if cfg.FanTempSource == config.FanSourceCoolantGPU {
+		if rampGPU {
 			curves = append(curves, curve(th, st, true))
 		}
 		controls = append(controls, equal(10, curves...))
 	}
 	safety := "48°C coolant triggers full cooling."
-	if cfg.FanTempSource == config.FanSourceCoolantGPU {
+	if rampGPU && st.GPU.Available {
 		safety += " At 88°C GPU, fans run at full speed."
 	}
 	controls = append(controls, caption(th, safety))
@@ -234,18 +241,29 @@ func lightingPage(th *material.Theme, st engine.State, v *viewState) W {
 	return stack(16, append(sections, panel(sync...))...)
 }
 
+func previewIcons(st engine.State) []string {
+	h := st.Hardware
+	var icons []string
+	for _, l := range h.LEDs {
+		if !h.Connected || !l.Connected {
+			continue
+		}
+		name := "fan"
+		if l.Index == 0 && len(h.Fans) > 0 && h.Fans[0].IsPump {
+			name = "pump"
+		}
+		icons = append(icons, name)
+	}
+	if len(icons) == 0 {
+		return []string{"fan"}
+	}
+	return icons
+}
+
 func lightingPreview(st engine.State) W {
 	return solid(13, rgb(0x16131e), pad(12, 11, func(g C) D {
-		n := 0
-		for _, l := range st.Hardware.LEDs {
-			if st.Hardware.Connected && l.Connected {
-				n++
-			}
-		}
-		if n == 0 {
-			n = 1
-		}
-		palette := engine.Preview(st, n, g.Now)
+		icons := previewIcons(st)
+		palette := engine.Preview(st, len(icons), g.Now)
 		var rotors []W
 		for i, p := range palette {
 			tone := ink{R: p.R, G: p.G, B: p.B, A: 255}
@@ -257,11 +275,7 @@ func lightingPreview(st engine.State) W {
 				}
 				arc(g, mid, float32(s)*.4, float32(g.Dp(2)), 1, tone)
 				g.Constraints = layout.Exact(image.Pt(s, s))
-				name := "fan"
-				if i == 0 && len(st.Hardware.Fans) > 0 && st.Hardware.Fans[0].IsPump {
-					name = "pump"
-				}
-				return center(glyph(name, unit.Dp(31), mix(colTrack, tone, .62)))(g)
+				return center(glyph(icons[i], unit.Dp(31), mix(colTrack, tone, .62)))(g)
 			}))
 		}
 		if st.Config.RGB.Mode == config.RGBModeRainbow || st.Config.RGB.Mode == config.RGBModeBreathing {

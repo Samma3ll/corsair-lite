@@ -5,7 +5,6 @@ package gpu
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -41,14 +40,14 @@ type nvmlDevice struct {
 // Monitor reads NVIDIA GPU temperatures directly from nvml.dll using pure-Go Win32 syscalls (zero CGO).
 type Monitor struct {
 	mu      sync.Mutex
-	dll     *windows.LazyDLL
+	dll     *windows.DLL
 	inited  bool
 	closed  bool
 	devices []nvmlDevice
 
-	procShutdown                         *windows.LazyProc
-	procGetTemp                          *windows.LazyProc
-	util, memory, power, clock, fan, rpm *windows.LazyProc
+	procShutdown                         *windows.Proc
+	procGetTemp                          *windows.Proc
+	util, memory, power, clock, fan, rpm *windows.Proc
 }
 
 // Open locates nvml.dll, initializes NVML, and enumerates installed NVIDIA GPUs.
@@ -58,6 +57,14 @@ func Open() (*Monitor, error) {
 		return nil, err
 	}
 
+	m, err := initMonitor(dll)
+	if err != nil {
+		dll.Release()
+	}
+	return m, err
+}
+
+func initMonitor(dll *windows.DLL) (*Monitor, error) {
 	procInit := findProc(dll, "nvmlInit_v2", "nvmlInit")
 	procShutdown := findProc(dll, "nvmlShutdown")
 	procCount := findProc(dll, "nvmlDeviceGetCount_v2", "nvmlDeviceGetCount")
@@ -232,34 +239,32 @@ func (m *Monitor) Close() error {
 		m.procShutdown.Call()
 		m.inited = false
 	}
+	if m.dll != nil {
+		return m.dll.Release()
+	}
 	return nil
 }
 
-func loadNVML() (*windows.LazyDLL, error) {
-	candidates := []string{"nvml.dll"}
-	if pf := os.Getenv("ProgramFiles"); pf != "" {
-		candidates = append(candidates, filepath.Join(pf, "NVIDIA Corporation", "NVSMI", "nvml.dll"))
-	}
-
-	var lastErr error
-	for _, path := range candidates {
-		dll := windows.NewLazySystemDLL(path)
-		if err := dll.Load(); err == nil {
-			return dll, nil
-		} else {
-			lastErr = err
+func loadNVML() (*windows.DLL, error) {
+	path := "nvml.dll"
+	handle, err := windows.LoadLibraryEx(path, 0, windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
+	if err != nil {
+		// Older drivers keep NVML and its dependencies together in NVSMI.
+		// Never search the working directory or PATH for either.
+		if pf, e := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0); e == nil && filepath.IsAbs(pf) {
+			path = filepath.Join(pf, "NVIDIA Corporation", "NVSMI", "nvml.dll")
+			handle, err = windows.LoadLibraryEx(path, 0, windows.LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
 		}
 	}
-	if lastErr == nil {
-		lastErr = errors.New("nvml.dll not found")
+	if err != nil {
+		return nil, fmt.Errorf("load nvml.dll: %w", err)
 	}
-	return nil, fmt.Errorf("load nvml.dll: %w", lastErr)
+	return &windows.DLL{Name: path, Handle: handle}, nil
 }
 
-func findProc(dll *windows.LazyDLL, names ...string) *windows.LazyProc {
+func findProc(dll *windows.DLL, names ...string) *windows.Proc {
 	for _, name := range names {
-		p := dll.NewProc(name)
-		if err := p.Find(); err == nil {
+		if p, err := dll.FindProc(name); err == nil {
 			return p
 		}
 	}

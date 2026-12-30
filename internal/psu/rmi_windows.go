@@ -32,24 +32,33 @@ func Open() (*Monitor, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, info := range devices {
-		if info.InputReportByteLength != 65 || info.OutputReportByteLength != 65 {
-			return nil, fmt.Errorf("unexpected RM650i report lengths %d/%d", info.InputReportByteLength, info.OutputReportByteLength)
-		}
-		dev, err := hidwin.OpenPath(info)
-		if err != nil {
-			return nil, err
-		}
-		m := &Monitor{dev: dev}
-		dev.Flush()
-		// Start the HID session only. Never set fan mode, OCP or rail selection.
-		if _, err := m.exchange(0xfe, 0x03); err != nil {
-			m.Close()
-			return nil, fmt.Errorf("RM650i handshake: %w", err)
-		}
-		return m, nil
+	info, err := selectInterface(devices)
+	if err != nil {
+		return nil, err
 	}
-	return nil, errors.New("Corsair RM650i USB interface not found")
+	dev, err := hidwin.OpenPath(info)
+	if err != nil {
+		return nil, err
+	}
+	m := &Monitor{dev: dev}
+	dev.Flush()
+	// Start the HID session only. Never set fan mode, OCP or rail selection.
+	if _, err := m.exchange(0xfe, 0x03); err != nil {
+		m.Close()
+		return nil, fmt.Errorf("RM650i handshake: %w", err)
+	}
+	return m, nil
+}
+
+func selectInterface(devices []hidwin.DeviceInfo) (hidwin.DeviceInfo, error) {
+	err := errors.New("Corsair RM650i USB interface not found")
+	for _, info := range devices {
+		if info.InputReportByteLength == 65 && info.OutputReportByteLength == 65 {
+			return info, nil
+		}
+		err = fmt.Errorf("unexpected RM650i report lengths %d/%d", info.InputReportByteLength, info.OutputReportByteLength)
+	}
+	return hidwin.DeviceInfo{}, err
 }
 
 func (m *Monitor) Close() { m.dev.Close() }

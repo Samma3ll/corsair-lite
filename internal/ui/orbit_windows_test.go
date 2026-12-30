@@ -34,7 +34,7 @@ func sampleDashboard() (engine.State, *engine.History) {
 			duty = 72
 		}
 		s.Hardware.Fans = append(s.Hardware.Fans, corsair.FanChannel{Index: i, IsPump: i == 0, Connected: true, Name: fmt.Sprintf("Fan %d", i), RPM: rpm, TargetPct: duty})
-		s.Hardware.LEDs = append(s.Hardware.LEDs, corsair.LEDChannel{Connected: true, Name: fmt.Sprintf("Port %d", i)})
+		s.Hardware.LEDs = append(s.Hardware.LEDs, corsair.LEDChannel{Index: i, Connected: true, Name: fmt.Sprintf("Port %d", i)})
 	}
 	s.MSI.Connected, s.MSI.Product = true, "MSI Mystic Light"
 	s.GPU.Available, s.GPU.Name, s.GPU.TempC = true, "NVIDIA GeForce RTX 4070", 62
@@ -63,6 +63,38 @@ func sampleDashboard() (engine.State, *engine.History) {
 		hist.Record(now.Add(-time.Duration(i)*1500*time.Millisecond), rows)
 	}
 	return s, &hist
+}
+
+func TestChartLabels(t *testing.T) {
+	cursor := &sensorControl{hover: true, x: 99}
+	for _, empty := range []engine.Trend{{}, {Span: time.Minute}, {Samples: 1}} {
+		if period, status := chartLabels(empty, "W", cursor, 100); period != "" || status != "" {
+			t.Errorf("empty history: %q, %q", period, status)
+		}
+	}
+	trend := engine.Trend{Samples: 1, Span: time.Minute}
+	trend.Bars[engine.BarCount-1], trend.Count[engine.BarCount-1] = 287, 1
+	if period, status := chartLabels(trend, "W", cursor, 100); period != "−2s to now" || status != "Avg 287.0 W" {
+		t.Errorf("latest bar: %q, %q", period, status)
+	}
+	cursor.x = 0
+	if _, status := chartLabels(trend, "W", cursor, 100); status != "No sample" {
+		t.Errorf("gap: %q", status)
+	}
+}
+
+func TestDisconnectedControls(t *testing.T) {
+	if detail := gpuRampDetail(true, true, false); !strings.Contains(detail, "GPU sensor unavailable") {
+		t.Errorf("manual mode with missing GPU: %q", detail)
+	}
+	s, _ := sampleDashboard()
+	if got := previewIcons(s); !slices.Equal(got, []string{"pump", "fan", "fan", "fan"}) {
+		t.Fatalf("all ports: %v", got)
+	}
+	s.Hardware.LEDs[0].Connected = false
+	if got := previewIcons(s); !slices.Equal(got, []string{"fan", "fan", "fan"}) {
+		t.Fatalf("disconnected cap: %v", got)
+	}
 }
 
 func TestDashboardPreferences(t *testing.T) {

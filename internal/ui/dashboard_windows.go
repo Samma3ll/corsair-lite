@@ -252,23 +252,36 @@ func historyCard(th *material.Theme, r engine.Reading, t engine.Trend, cursor *s
 		if r.Detail != "" {
 			left = stack(4, left, label(th, r.Detail, 10, colFaint, font.Normal))
 		}
-		period := "−" + durationLabel(t.Span)
 		chart := stack(5, bars(t, tone, cursor), func(g C) D {
-			status := "Now"
-			if cursor.hover && g.Constraints.Max.X > 0 {
-				idx := cursor.index(g.Constraints.Max.X)
-				age := time.Duration(engine.BarCount-1-idx) * t.Span / engine.BarCount
-				status = "No sample"
-				if t.Count[idx] > 0 {
-					status = fmt.Sprintf("Avg %.1f%s", t.Bars[idx], r.Unit)
-				}
-				period = "−" + durationLabel(age+t.Span/engine.BarCount) + " to −" + durationLabel(age)
-			}
+			period, status := chartLabels(t, r.Unit, cursor, g.Constraints.Max.X)
 			return pair(label(th, period, 10, colMuted, font.Normal), label(th, status, 10, colMuted, font.Normal))(g)
 		})
 		content := row(layout.Rigid(width(w, left)), layout.Flexed(1, chart))
 		return surface(19, mix(colCard, tone, .095), rgb(0x242031), mix(colCard, tone, .2), pad(18, 13, content))(g)
 	}
+}
+
+func chartLabels(t engine.Trend, suffix string, cursor *sensorControl, width int) (string, string) {
+	if t.Samples == 0 || t.Span <= 0 {
+		return "", ""
+	}
+	if !cursor.hover || width <= 0 {
+		return "−" + durationLabel(t.Span), "Now"
+	}
+	idx := cursor.index(width)
+	age := time.Duration(engine.BarCount-1-idx) * t.Span / engine.BarCount
+	end := "now"
+	if age > 0 {
+		end = "−" + durationLabel(age)
+	}
+	period := "−" + durationLabel(age+t.Span/engine.BarCount) + " to " + end
+	if t.Count[idx] == 0 {
+		return period, "No sample"
+	}
+	if suffix == "W" {
+		suffix = " W"
+	}
+	return period, fmt.Sprintf("Avg %.1f%s", t.Bars[idx], suffix)
 }
 
 func durationLabel(d time.Duration) string {
@@ -361,11 +374,7 @@ func tiles(th *material.Theme, data []engine.Reading) W {
 					}
 					cells = append(cells, solid(16, colCard, pad(4, 12, stack(5, center(dial(icon, r.Fill, tone)), center(caption(th, r.Label)), center(label(th, value, 17, colText, font.Medium)), center(label(th, "RPM", 10, colFaint, font.Medium))))))
 				} else {
-					detail := r.Detail
-					if detail == "" {
-						detail = "All cores"
-					}
-					cells = append(cells, solid(16, colCard, pad(6, 13, stack(6, center(caption(th, r.Label)), center(label(th, fmt.Sprintf("%.0f%%", r.Value), 23, tone, font.Medium)), center(label(th, detail, 10, colMuted, font.Normal)), pad(5, 2, meter(r.Value, tone))))))
+					cells = append(cells, solid(16, colCard, pad(6, 13, stack(6, center(caption(th, r.Label)), center(label(th, fmt.Sprintf("%.0f%%", r.Value), 23, tone, font.Medium)), center(label(th, r.Detail, 10, colMuted, font.Normal)), pad(5, 2, meter(r.Value, tone))))))
 				}
 			}
 			rows = append(rows, equal(10, cells...))
