@@ -58,4 +58,39 @@ func TestNormalizeClampsPumpSafetyFloor(t *testing.T) {
 	if !cfg.RGB.SyncMSI || !cfg.RGB.SyncRAM {
 		t.Fatalf("expected SyncMSI and SyncRAM defaults to be true, got msi=%v ram=%v", cfg.RGB.SyncMSI, cfg.RGB.SyncRAM)
 	}
+	if cfg.FanTempSource != FanSourceCoolantGPU {
+		t.Fatalf("expected FanTempSource default %q, got %q", FanSourceCoolantGPU, cfg.FanTempSource)
+	}
+
+	cfg.FanTempSource = "invalid"
+	cfg.Normalize()
+	if cfg.FanTempSource != FanSourceCoolantGPU {
+		t.Fatalf("expected invalid FanTempSource to normalize to %q, got %q", FanSourceCoolantGPU, cfg.FanTempSource)
+	}
+
+	cfg.FanTempSource = FanSourceCoolant
+	cfg.Normalize()
+	if cfg.FanTempSource != FanSourceCoolant {
+		t.Fatalf("expected valid FanTempSource %q to be preserved, got %q", FanSourceCoolant, cfg.FanTempSource)
+	}
+}
+
+func TestGPUFanCurvesMonotonic(t *testing.T) {
+	for _, preset := range []string{PresetQuiet, PresetBalanced, PresetPerformance} {
+		pts := GPUFanCurve(preset)
+		if len(pts) < 3 {
+			t.Fatalf("GPUFanCurve(%q) has too few points: %d", preset, len(pts))
+		}
+		for i := 1; i < len(pts); i++ {
+			if pts[i].TempC <= pts[i-1].TempC {
+				t.Errorf("GPUFanCurve(%q) temps not strictly increasing at %d", preset, i)
+			}
+			if pts[i].Duty < pts[i-1].Duty {
+				t.Errorf("GPUFanCurve(%q) duties decrease at %d", preset, i)
+			}
+		}
+		if pts[len(pts)-1].Duty != 100 {
+			t.Errorf("GPUFanCurve(%q) should reach 100%% duty, got %d", preset, pts[len(pts)-1].Duty)
+		}
+	}
 }

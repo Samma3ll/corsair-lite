@@ -349,8 +349,12 @@ func (t *Tray) showContextMenu(hwnd uintptr) {
 				break
 			}
 		}
-		if st.Hardware.HasCoolant {
+		if st.Hardware.HasCoolant && st.GPU.Available {
+			statusText = fmt.Sprintf("%s  •  %.1f°C  •  GPU %.0f°C  •  Pump %d RPM", st.Hardware.AIOType, st.Hardware.CoolantTempC, st.GPU.TempC, pumpRPM)
+		} else if st.Hardware.HasCoolant {
 			statusText = fmt.Sprintf("%s  •  %.1f°C  •  Pump %d RPM", st.Hardware.AIOType, st.Hardware.CoolantTempC, pumpRPM)
+		} else if st.GPU.Available {
+			statusText = fmt.Sprintf("%s  •  GPU %.0f°C  •  Pump %d RPM", st.Hardware.AIOType, st.GPU.TempC, pumpRPM)
 		} else {
 			statusText = fmt.Sprintf("%s  •  Pump %d RPM", st.Hardware.AIOType, pumpRPM)
 		}

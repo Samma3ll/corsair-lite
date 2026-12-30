@@ -8,26 +8,83 @@ import (
 	"strings"
 
 	"github.com/Samma3ll/corsair-lite/internal/corsair"
+	"github.com/Samma3ll/corsair-lite/internal/cpu"
 	"github.com/Samma3ll/corsair-lite/internal/eneram"
+	"github.com/Samma3ll/corsair-lite/internal/gpu"
 	"github.com/Samma3ll/corsair-lite/internal/hidwin"
 	"github.com/Samma3ll/corsair-lite/internal/msi"
+	"github.com/Samma3ll/corsair-lite/internal/psu"
 )
 
 func main() {
-	target := flag.String("device", "all", "Device to probe: all, corsair, msi, ram")
+	target := flag.String("device", "all", "Device to probe: all, corsair, cpu, gpu, msi, psu, ram")
 	flag.Parse()
 
 	switch strings.ToLower(*target) {
 	case "corsair":
 		probeCorsair()
+	case "cpu":
+		probeCPU()
+	case "psu":
+		probePSU()
+	case "gpu":
+		probeGPU()
 	case "msi":
 		probeMSI()
 	case "ram":
 		probeRAM()
-	default:
+	case "all":
 		probeCorsair()
+		probeCPU()
+		probePSU()
+		probeGPU()
 		probeMSI()
 		probeRAM()
+	default:
+		flag.Usage()
+	}
+}
+
+func probePSU() {
+	mon, err := psu.Open()
+	if err != nil {
+		fmt.Println("PSU unavailable:", err)
+		return
+	}
+	defer mon.Close()
+	s, err := mon.Poll()
+	if err != nil {
+		fmt.Println("PSU read failed:", err)
+		return
+	}
+	fmt.Printf("Corsair RM650i DC output: %.1f W\n", s.OutputW)
+	for i, ok := range s.HasTemp {
+		if ok {
+			fmt.Printf("  Temperature %d: %.1f°C\n", i+1, s.TempC[i])
+		}
+	}
+	if s.HasFan {
+		fmt.Printf("  PSU fan: %d RPM\n", s.FanRPM)
+	}
+}
+
+func probeCPU() {
+	mon, err := cpu.Open()
+	if err != nil {
+		fmt.Println("CPU unavailable:", err)
+		return
+	}
+	defer mon.Close()
+	s, err := mon.Poll()
+	if err != nil {
+		fmt.Println("CPU read failed:", err)
+		return
+	}
+	fmt.Printf("Ryzen CPU (Tctl/Tdie): %.1f°C\n", s.TempC)
+	for i, ok := range s.HasCCD {
+		if ok {
+			fmt.Printf("  CCD%d: %.1f°C\n", i+1, s.CCD[i])
+		}
 	}
 }
 
@@ -124,4 +181,22 @@ func probeRAM() {
 		fmt.Printf("  Stick %d: Bus=0x%04X Addr=0x%02X Version=%q LEDs=%d DirectReg=0x%04X\n",
 			i+1, s.BusPort, s.Address, s.Version, s.LEDCount, s.DirectReg)
 	}
+}
+
+func probeGPU() {
+	fmt.Println("\n=== Probing NVIDIA GPU Temperature (NVML) ===")
+	mon, err := gpu.Open()
+	if err != nil {
+		fmt.Printf("GPU telemetry unavailable: %v\n", err)
+		return
+	}
+	defer func() { _ = mon.Close() }()
+
+	snap, err := mon.Poll()
+	if err != nil {
+		fmt.Printf("GPU poll error: %v\n", err)
+		return
+	}
+	fmt.Printf("GPU      : %s (count=%d)\n", snap.Name, snap.Count)
+	fmt.Printf("Temp     : %.0f °C\n", snap.TempC)
 }

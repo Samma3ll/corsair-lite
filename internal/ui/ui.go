@@ -37,6 +37,7 @@ var (
 	colAccentDim = color.NRGBA{R: 14, G: 78, B: 108, A: 255}
 	colGreen     = color.NRGBA{R: 52, G: 211, B: 153, A: 255}
 	colAmber     = color.NRGBA{R: 251, G: 191, B: 36, A: 255}
+	colPurple    = color.NRGBA{R: 168, G: 85, B: 247, A: 255}
 	colRed       = color.NRGBA{R: 248, G: 113, B: 113, A: 255}
 	colText      = color.NRGBA{R: 235, G: 241, B: 250, A: 255}
 	colMuted     = color.NRGBA{R: 145, G: 158, B: 182, A: 255}
@@ -147,6 +148,7 @@ type viewState struct {
 	chkStartMin widget.Bool
 
 	presetBtns [4]widget.Clickable
+	chkRampGPU widget.Bool
 	syncFans   widget.Bool
 	pumpSlider widget.Float
 	fanSliders [6]widget.Float
@@ -208,6 +210,7 @@ func (m *Manager) renderFrame(gtx layout.Context, th *material.Theme, vs *viewSt
 		vs.syncFromConfig(cfg)
 		vs.synced = true
 	} else {
+		vs.chkRampGPU.Value = cfg.FanTempSource == config.FanSourceCoolantGPU
 		vs.syncFans.Value = cfg.SyncFans
 		vs.chkStartMin.Value = cfg.StartMinimized
 		vs.chkSyncMSI.Value = cfg.RGB.SyncMSI
@@ -269,6 +272,17 @@ func (m *Manager) renderFrame(gtx layout.Context, th *material.Theme, vs *viewSt
 			chosen := p
 			m.eng.UpdateConfig(func(c *config.Config) { c.CoolingPreset = chosen })
 		}
+	}
+
+	if vs.chkRampGPU.Update(gtx) {
+		useGPU := vs.chkRampGPU.Value
+		m.eng.UpdateConfig(func(c *config.Config) {
+			if useGPU {
+				c.FanTempSource = config.FanSourceCoolantGPU
+			} else {
+				c.FanTempSource = config.FanSourceCoolant
+			}
+		})
 	}
 
 	if vs.syncFans.Update(gtx) {
@@ -395,6 +409,7 @@ func (m *Manager) renderFrame(gtx layout.Context, th *material.Theme, vs *viewSt
 }
 
 func (vs *viewState) syncFromConfig(cfg config.Config) {
+	vs.chkRampGPU.Value = cfg.FanTempSource == config.FanSourceCoolantGPU
 	vs.syncFans.Value = cfg.SyncFans
 	vs.chkStartMin.Value = cfg.StartMinimized
 	vs.chkSyncMSI.Value = cfg.RGB.SyncMSI
@@ -442,6 +457,38 @@ func (m *Manager) layoutHeader(gtx layout.Context, th *material.Theme, st engine
 							return lbl.Layout(gtx)
 						}),
 					)
+				}),
+				// GPU temp pill
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					if !st.GPU.Available {
+						return layout.Dimensions{}
+					}
+					tempCol := colPurple
+					if st.GPU.TempC >= 78 {
+						tempCol = colRed
+					} else if st.GPU.TempC >= 65 {
+						tempCol = colAmber
+					}
+					return layout.Inset{Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return drawCard(gtx, colCardAlt, 8, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Caption(th, "GPU")
+										l.TextSize = unit.Sp(9)
+										l.Color = colMuted
+										return l.Layout(gtx)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										l := material.Body1(th, fmt.Sprintf("%.0f°C", st.GPU.TempC))
+										l.Font.Weight = font.Bold
+										l.Color = tempCol
+										return l.Layout(gtx)
+									}),
+								)
+							})
+						})
+					})
 				}),
 				// Coolant temp pill
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -506,6 +553,9 @@ func (m *Manager) layoutCoolingTab(gtx layout.Context, th *material.Theme, st en
 	}
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layoutTelemetry(gtx, th, st)
+		}),
 		// Preset Card
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return drawCard(gtx, colCard, 10, func(gtx layout.Context) layout.Dimensions {
@@ -531,13 +581,67 @@ func (m *Manager) layoutCoolingTab(gtx layout.Context, th *material.Theme, st en
 							}
 							return layout.Flex{}.Layout(gtx, children...)
 						}),
-						layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+						// GPU fan ramp toggle + active fan driver indicator
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Alignment: layout.Middle}.Layout(gtx,
+								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+									cb := material.CheckBox(th, &vs.chkRampGPU, "Also ramp fans on GPU temp")
+									cb.Size = unit.Dp(18)
+									cb.TextSize = unit.Sp(12)
+									cb.Color = colText
+									cb.IconColor = colPurple
+									return cb.Layout(gtx)
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									var status string
+									col := colMuted
+									if cfg.FanTempSource == config.FanSourceCoolantGPU && !st.GPU.Available {
+										status = "GPU sensor N/A"
+										col = colAmber
+									} else if st.FanDriver != "" {
+										status = "Active: " + st.FanDriver
+										switch st.FanDriver {
+										case "GPU":
+											col = colPurple
+										case "Emergency (Coolant)", "Emergency (GPU)":
+											col = colRed
+										case "Coolant":
+											col = colAccent
+										}
+									}
+									if status == "" {
+										return layout.Dimensions{}
+									}
+									l := material.Caption(th, status)
+									l.Color = col
+									l.Font.Weight = font.SemiBold
+									return l.Layout(gtx)
+								}),
+							)
+						}),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 						// Curve preview graph (for curve presets)
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							if cfg.CoolingPreset == config.PresetManual {
-								l := material.Caption(th, "Manual mode active — use sliders below. Emergency 100% ramp triggers at 48°C coolant.")
+								msg := "Manual mode active — use sliders below. Emergency 100% ramp triggers at 48°C coolant."
+								if cfg.FanTempSource == config.FanSourceCoolantGPU {
+									msg = "Manual mode active — use sliders below. Emergency 100% ramp at 48°C coolant or 88°C GPU."
+								}
+								l := material.Caption(th, msg)
 								l.Color = colMuted
 								return l.Layout(gtx)
+							}
+							if cfg.FanTempSource == config.FanSourceCoolantGPU {
+								return layout.Flex{}.Layout(gtx,
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										return drawCurveGraph(gtx, th, cfg.CoolingPreset, st.Hardware.CoolantTempC, st.Hardware.HasCoolant)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										return drawGPUCurveGraph(gtx, th, cfg.CoolingPreset, st.GPU.TempC, st.GPU.Available)
+									}),
+								)
 							}
 							return drawCurveGraph(gtx, th, cfg.CoolingPreset, st.Hardware.CoolantTempC, st.Hardware.HasCoolant)
 						}),
@@ -1048,7 +1152,83 @@ func drawCurveGraph(gtx layout.Context, th *material.Theme, preset string, curre
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			l := material.Caption(th, "Curve: 20°C–50°C coolant  •  Green = Pump  •  Cyan = Fans  •  Amber = Current temp")
+			l := material.Caption(th, "Coolant 20–50°C • Green=Pump • Cyan=Fans")
+			l.TextSize = unit.Sp(10)
+			l.Color = colMuted
+			return l.Layout(gtx)
+		}),
+	)
+}
+
+func drawGPUCurveGraph(gtx layout.Context, th *material.Theme, preset string, currentTemp float64, hasTemp bool) layout.Dimensions {
+	h := gtx.Dp(96)
+	w := gtx.Constraints.Max.X
+	if w < 100 {
+		w = gtx.Dp(200)
+	}
+	size := image.Pt(w, h)
+
+	// Background box
+	rr := clip.UniformRRect(image.Rectangle{Max: size}, gtx.Dp(8))
+	paint.FillShape(gtx.Ops, colCardAlt, rr.Op(gtx.Ops))
+
+	padL, padR, padT, padB := float32(12), float32(12), float32(10), float32(14)
+	plotW := float32(w) - padL - padR
+	plotH := float32(h) - padT - padB
+
+	mapPoint := func(tempC float64, duty uint8) f32.Point {
+		tx := float32((tempC - 30.0) / 60.0) // 30°C..90°C
+		if tx < 0 {
+			tx = 0
+		}
+		if tx > 1 {
+			tx = 1
+		}
+		ty := 1.0 - float32(duty)/100.0
+		return f32.Pt(padL+tx*plotW, padT+ty*plotH)
+	}
+
+	// Horizontal grid lines (25%, 50%, 75%)
+	for _, pct := range []uint8{25, 50, 75} {
+		p0 := mapPoint(30, pct)
+		p1 := mapPoint(90, pct)
+		strokeLine(gtx.Ops, p0, p1, 1, colBorder)
+	}
+
+	// Draw GPU Fan curve (purple)
+	gpuPts := config.GPUFanCurve(preset)
+	if len(gpuPts) >= 2 {
+		var path clip.Path
+		path.Begin(gtx.Ops)
+		path.MoveTo(mapPoint(gpuPts[0].TempC, gpuPts[0].Duty))
+		for _, p := range gpuPts[1:] {
+			path.LineTo(mapPoint(p.TempC, p.Duty))
+		}
+		paint.FillShape(gtx.Ops, colPurple, clip.Stroke{Path: path.End(), Width: 2.2}.Op())
+	}
+
+	// Live GPU temp marker
+	if hasTemp {
+		xPt := mapPoint(currentTemp, 0).X
+		strokeLine(gtx.Ops, f32.Pt(xPt, padT), f32.Pt(xPt, padT+plotH), 1.5, colAmber)
+
+		fanDuty := config.EvaluateCurve(gpuPts, currentTemp)
+		dot := mapPoint(currentTemp, fanDuty)
+		r := float32(4.5)
+		circle := clip.Ellipse{
+			Min: image.Pt(int(dot.X-r), int(dot.Y-r)),
+			Max: image.Pt(int(dot.X+r), int(dot.Y+r)),
+		}
+		paint.FillShape(gtx.Ops, colAmber, circle.Op(gtx.Ops))
+	}
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Dimensions{Size: size}
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			l := material.Caption(th, "GPU 30–90°C • Purple=Fans (max wins)")
 			l.TextSize = unit.Sp(10)
 			l.Color = colMuted
 			return l.Layout(gtx)

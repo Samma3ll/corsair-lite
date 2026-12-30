@@ -9,35 +9,53 @@ import (
 
 	"github.com/Samma3ll/corsair-lite/internal/config"
 	"github.com/Samma3ll/corsair-lite/internal/corsair"
+	"github.com/Samma3ll/corsair-lite/internal/cpu"
 	"github.com/Samma3ll/corsair-lite/internal/eneram"
+	"github.com/Samma3ll/corsair-lite/internal/gpu"
 	"github.com/Samma3ll/corsair-lite/internal/msi"
+	"github.com/Samma3ll/corsair-lite/internal/psu"
 )
 
-const emergencyCoolantTempC = 48.0
+const (
+	emergencyCoolantTempC = 48.0
+	emergencyGPUTempC     = 88.0
+)
 
 // State is a thread-safe snapshot of hardware telemetry, synced RGB devices, and current user config.
 type State struct {
-	Hardware corsair.Snapshot
-	MSI      msi.Snapshot
-	RAM      eneram.Snapshot
-	Config   config.Config
-	SavedAt  time.Time
+	Hardware  corsair.Snapshot
+	CPU       cpu.Snapshot
+	PSU       psu.Snapshot
+	GPU       gpu.Snapshot
+	FanDriver string
+	MSI       msi.Snapshot
+	RAM       eneram.Snapshot
+	Config    config.Config
+	SavedAt   time.Time
 }
 
 // Engine manages the Commander CORE lifecycle, cooling loop, synced RGB loops (Corsair, MSI MB, ENE RAM), and config persistence.
 type Engine struct {
-	mu           sync.RWMutex
-	ctrl         *corsair.Controller
-	msiCtrl      *msi.Controller
-	ramCtrl      *eneram.Controller
-	cfg          config.Config
-	snap         corsair.Snapshot
-	msiSnap      msi.Snapshot
-	ramSnap      eneram.Snapshot
-	savedAt      time.Time
-	lastDuties   map[int]uint8
-	lastSpeedSet time.Time
-	rgbStart     time.Time
+	mu            sync.RWMutex
+	ctrl          *corsair.Controller
+	gpuMon        *gpu.Monitor
+	msiCtrl       *msi.Controller
+	ramCtrl       *eneram.Controller
+	cfg           config.Config
+	snap          corsair.Snapshot
+	cpuSnap       cpu.Snapshot
+	psuSnap       psu.Snapshot
+	gpuSnap       gpu.Snapshot
+	lastGPUTry    time.Time
+	smoothGPUTemp float64
+	hasSmoothGPU  bool
+	fanDriver     string
+	msiSnap       msi.Snapshot
+	ramSnap       eneram.Snapshot
+	savedAt       time.Time
+	lastDuties    map[int]uint8
+	lastSpeedSet  time.Time
+	rgbStart      time.Time
 
 	speedWake chan struct{}
 	rgbWake   chan struct{}
@@ -89,11 +107,15 @@ func (e *Engine) State() State {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return State{
-		Hardware: e.snap,
-		MSI:      e.msiSnap,
-		RAM:      e.ramSnap,
-		Config:   e.cfg,
-		SavedAt:  e.savedAt,
+		Hardware:  e.snap,
+		CPU:       e.cpuSnap,
+		PSU:       e.psuSnap,
+		GPU:       e.gpuSnap,
+		FanDriver: e.fanDriver,
+		MSI:       e.msiSnap,
+		RAM:       e.ramSnap,
+		Config:    e.cfg,
+		SavedAt:   e.savedAt,
 	}
 }
 
@@ -140,7 +162,8 @@ func (e *Engine) wakeRGB() {
 
 // Start launches the hardware telemetry/cooling loop and synchronized RGB loops.
 func (e *Engine) Start() {
-	e.wg.Add(4)
+	e.wg.Add(5)
+	go e.telemetryLoop()
 	go e.coolingLoop()
 	go e.rgbLoop()
 	go e.msiRGBLoop()
@@ -162,15 +185,20 @@ func (e *Engine) Stop() {
 
 	e.mu.Lock()
 	ctrl := e.ctrl
+	gpuMon := e.gpuMon
 	msiCtrl := e.msiCtrl
 	ramCtrl := e.ramCtrl
 	e.ctrl = nil
+	e.gpuMon = nil
 	e.msiCtrl = nil
 	e.ramCtrl = nil
 	e.mu.Unlock()
 
 	if ctrl != nil {
 		_ = ctrl.Close()
+	}
+	if gpuMon != nil {
+		_ = gpuMon.Close()
 	}
 	if msiCtrl != nil {
 		_ = msiCtrl.Close()
@@ -334,7 +362,73 @@ func (e *Engine) coolingLoop() {
 	}
 }
 
+func (e *Engine) pollGPU() (gpu.Snapshot, float64) {
+	e.mu.RLock()
+	mon := e.gpuMon
+	lastTry := e.lastGPUTry
+	prevSnap := e.gpuSnap
+	prevSmooth := e.smoothGPUTemp
+	hasSmooth := e.hasSmoothGPU
+	e.mu.RUnlock()
+
+	if mon == nil {
+		if !lastTry.IsZero() && time.Since(lastTry) < 10*time.Second {
+			return prevSnap, prevSmooth
+		}
+		newMon, err := gpu.Open()
+		e.mu.Lock()
+		e.lastGPUTry = time.Now()
+		if err != nil {
+			e.gpuSnap = gpu.Snapshot{LastError: err.Error()}
+			e.hasSmoothGPU = false
+			snap := e.gpuSnap
+			e.mu.Unlock()
+			return snap, 0
+		}
+		e.gpuMon = newMon
+		e.mu.Unlock()
+		mon = newMon
+	}
+
+	snap, err := mon.Poll()
+	if err != nil {
+		_ = mon.Close()
+		e.mu.Lock()
+		if e.gpuMon == mon {
+			e.gpuMon = nil
+		}
+		e.gpuSnap = gpu.Snapshot{LastError: err.Error()}
+		e.hasSmoothGPU = false
+		out := e.gpuSnap
+		e.mu.Unlock()
+		return out, 0
+	}
+
+	smooth := smoothGPUTemp(prevSmooth, snap.TempC, hasSmooth)
+	e.mu.Lock()
+	e.gpuSnap = snap
+	e.smoothGPUTemp = smooth
+	e.hasSmoothGPU = true
+	e.mu.Unlock()
+	return snap, smooth
+}
+
+// smoothGPUTemp applies asymmetric exponential smoothing to GPU temperature so fans ramp up
+// promptly under gaming loads while spinning down smoothly without hunting on brief dips.
+func smoothGPUTemp(prev, raw float64, hasPrev bool) float64 {
+	if !hasPrev {
+		return raw
+	}
+	alpha := 0.25
+	if raw > prev {
+		alpha = 0.50
+	}
+	return prev + alpha*(raw-prev)
+}
+
 func (e *Engine) coolingTick(forceApply bool) {
+	gpuSnap, smoothGPU := e.pollGPU()
+
 	ctrl := e.ensureConnected()
 	if ctrl == nil {
 		return
@@ -352,7 +446,7 @@ func (e *Engine) coolingTick(forceApply bool) {
 	lastSet := e.lastSpeedSet
 	e.mu.RUnlock()
 
-	targets := computeTargets(snap, cfg)
+	targets, fanDriver := computeTargets(snap, gpuSnap, smoothGPU, cfg)
 
 	needApply := forceApply || time.Since(lastSet) >= 10*time.Second || len(prevDuties) != len(targets)
 	if !needApply {
@@ -379,6 +473,7 @@ func (e *Engine) coolingTick(forceApply bool) {
 		e.lastDuties = targets
 		e.lastSpeedSet = time.Now()
 		e.snap = snap
+		e.fanDriver = fanDriver
 		e.mu.Unlock()
 	} else {
 		for i := range snap.Fans {
@@ -388,13 +483,14 @@ func (e *Engine) coolingTick(forceApply bool) {
 		}
 		e.mu.Lock()
 		e.snap = snap
+		e.fanDriver = fanDriver
 		e.mu.Unlock()
 	}
 
 	e.notify()
 }
 
-func computeTargets(snap corsair.Snapshot, cfg config.Config) map[int]uint8 {
+func computeTargets(snap corsair.Snapshot, gpuSnap gpu.Snapshot, effectiveGPUTempC float64, cfg config.Config) (map[int]uint8, string) {
 	targets := make(map[int]uint8, len(snap.Fans))
 
 	tempC := 35.0
@@ -404,10 +500,37 @@ func computeTargets(snap corsair.Snapshot, cfg config.Config) map[int]uint8 {
 		tempC = snap.ProbeTempC
 	}
 
-	emergency := snap.HasCoolant && snap.CoolantTempC >= emergencyCoolantTempC
+	coolantEmergency := snap.HasCoolant && snap.CoolantTempC >= emergencyCoolantTempC
+	useGPU := cfg.FanTempSource == config.FanSourceCoolantGPU && gpuSnap.Available
+	if useGPU && effectiveGPUTempC <= 0 {
+		effectiveGPUTempC = gpuSnap.TempC
+	}
+	gpuEmergency := useGPU && gpuSnap.TempC >= emergencyGPUTempC
 
 	pumpCurve := config.PumpCurve(cfg.CoolingPreset)
 	fanCurve := config.FanCurve(cfg.CoolingPreset)
+	gpuCurve := config.GPUFanCurve(cfg.CoolingPreset)
+
+	fanDriver := "Coolant"
+	var autoFanDuty uint8
+	switch {
+	case coolantEmergency:
+		fanDriver = "Emergency (Coolant)"
+	case gpuEmergency:
+		fanDriver = "Emergency (GPU)"
+	case cfg.CoolingPreset == config.PresetManual:
+		fanDriver = "Manual"
+	default:
+		coolantDuty := config.EvaluateCurve(fanCurve, tempC)
+		autoFanDuty = coolantDuty
+		if useGPU {
+			gpuDuty := config.EvaluateCurve(gpuCurve, effectiveGPUTempC)
+			if gpuDuty > coolantDuty {
+				autoFanDuty = gpuDuty
+				fanDriver = "GPU"
+			}
+		}
+	}
 
 	for _, f := range snap.Fans {
 		if !f.Connected {
@@ -415,7 +538,9 @@ func computeTargets(snap corsair.Snapshot, cfg config.Config) map[int]uint8 {
 		}
 		var duty uint8
 		switch {
-		case emergency:
+		case coolantEmergency:
+			duty = 100
+		case !f.IsPump && gpuEmergency:
 			duty = 100
 		case cfg.CoolingPreset == config.PresetManual:
 			if f.IsPump {
@@ -437,7 +562,7 @@ func computeTargets(snap corsair.Snapshot, cfg config.Config) map[int]uint8 {
 			if f.IsPump {
 				duty = config.EvaluateCurve(pumpCurve, tempC)
 			} else {
-				duty = config.EvaluateCurve(fanCurve, tempC)
+				duty = autoFanDuty
 			}
 		}
 		if f.IsPump && duty < corsair.MinSafePumpDuty {
@@ -445,7 +570,7 @@ func computeTargets(snap corsair.Snapshot, cfg config.Config) map[int]uint8 {
 		}
 		targets[f.Index] = duty
 	}
-	return targets
+	return targets, fanDriver
 }
 
 func (e *Engine) rgbLoop() {

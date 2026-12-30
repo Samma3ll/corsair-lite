@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 
 	"gioui.org/app"
@@ -83,22 +84,7 @@ func main() {
 
 	eng.Subscribe(func(st engine.State) {
 		uiMgr.Invalidate()
-		if !st.Hardware.Connected {
-			tr.UpdateTooltip("Corsair Lite — Commander CORE disconnected")
-			return
-		}
-		pumpRPM := 0
-		for _, f := range st.Hardware.Fans {
-			if f.IsPump {
-				pumpRPM = f.RPM
-				break
-			}
-		}
-		if st.Hardware.HasCoolant {
-			tr.UpdateTooltip(fmt.Sprintf("Corsair Lite — %.1f°C | Pump %d RPM", st.Hardware.CoolantTempC, pumpRPM))
-		} else {
-			tr.UpdateTooltip(fmt.Sprintf("Corsair Lite — Pump %d RPM", pumpRPM))
-		}
+		tr.UpdateTooltip(tooltip(st))
 	})
 
 	eng.Start()
@@ -108,4 +94,34 @@ func main() {
 	}
 
 	app.Main()
+}
+
+func tooltip(st engine.State) string {
+	var parts []string
+	if !st.Hardware.Connected {
+		parts = append(parts, "Commander CORE disconnected")
+	} else {
+		if st.Hardware.HasCoolant {
+			parts = append(parts, fmt.Sprintf("Coolant %.1f°C", st.Hardware.CoolantTempC))
+		}
+		for _, f := range st.Hardware.Fans {
+			if f.IsPump && f.Connected {
+				parts = append(parts, fmt.Sprintf("Pump %d RPM", f.RPM))
+				break
+			}
+		}
+	}
+	if st.CPU.Available {
+		parts = append(parts, fmt.Sprintf("CPU %.1f°C", st.CPU.TempC))
+	}
+	if st.GPU.Available {
+		parts = append(parts, fmt.Sprintf("GPU %.0f°C", st.GPU.TempC))
+	}
+	if st.PSU.Available {
+		parts = append(parts, fmt.Sprintf("PSU out %.0f W", st.PSU.OutputW))
+	}
+	if len(parts) == 0 {
+		return "Corsair Lite"
+	}
+	return "Corsair Lite — " + strings.Join(parts, " | ")
 }

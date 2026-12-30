@@ -9,9 +9,11 @@ Controls your **AIO pump**, **connected PWM fans**, **coolant temperature curves
 - **Pure Go, Zero CGO:** Compiles cleanly on Windows with `CGO_ENABLED=0` using native Win32 HID (`setupapi.dll` + `hid.dll`), native Win32 System Tray (`Shell_NotifyIconW`), and [Gio](https://gioui.org) Direct3D 11 UI.
 - **Zero-GPU Background Mode:** Closing the control panel destroys the D3D window completely and minimizes to the system tray while cooling curves and RGB continue running quietly.
 - **Cooling & Safety:**
-  - Live coolant temperature, pump RPM, and per-fan RPM telemetry.
-  - Built-in coolant-temperature curves (**Quiet**, **Balanced**, **Performance**) plus **Manual** mode (sync all fans or control individually).
-  - Hard **50% minimum pump duty safety floor** and automatic **100% thermal emergency ramp** at 48°C coolant.
+  - Live coolant temperature, NVIDIA GPU temperature (via pure-Go `nvml.dll`), pump RPM, and per-fan RPM telemetry.
+  - Optional Ryzen CPU and Corsair RM650i readings in **Cooling & Pump** and the tray tooltip. These sensors run independently of the cooling loop and never change fan or pump targets.
+  - Built-in coolant and GPU fan curves (**Quiet**, **Balanced**, **Performance**) plus **Manual** mode (sync all fans or control individually).
+  - Fans can ramp on the higher of **Coolant** and **GPU** curves (`max(coolant, gpu)`) with asymmetric GPU smoothing so fans respond quickly under load without hunting, while the AIO pump stays driven by coolant temp.
+  - Hard **50% minimum pump duty safety floor** and automatic **100% thermal emergency ramp** at 48°C coolant (and 88°C GPU for fans when GPU ramping is enabled).
   - Restores Commander CORE **Hardware Mode** cleanly on exit or Windows shutdown.
 - **RGB Lighting:**
   - Automatic detection of connected AIO pump cap LEDs and Corsair RGB fan channels (QL, LL, HD, ML PRO, 8-LED, strips).
@@ -20,7 +22,7 @@ Controls your **AIO pump**, **connected PWM fans**, **coolant temperature curves
   - Modes: **Static**, **Breathing**, **Rainbow**, **Coolant Temp Reactive**, and **Off** — synchronized across Commander CORE, MSI motherboard, and RAM with per-device enable toggles.
   - Brightness, effect speed, color swatches, and RGB sliders.
 - **System Tray:**
-  - Live hover tooltip showing coolant temp and pump RPM.
+  - Live tooltip with available coolant, pump, CPU, GPU and PSU readings.
   - Left-click to toggle the control panel; right-click for quick cooling & RGB preset switching.
 
 ## Prerequisites
@@ -43,6 +45,17 @@ go build -ldflags="-H=windowsgui -s -w" -o corsair-lite.exe ./cmd/corsair-lite
 
 ### Diagnostic Hardware Probe
 
+To check the CPU or PSU alone without taking control of the Commander CORE, run either command.
+
+```powershell
+go run ./cmd/probe -device cpu
+go run ./cmd/probe -device psu
+```
+
+The CPU reader supports AMD Vermeer (family 19h, model 21h) with the 1022:1480 host bridge and an existing accessible WinRing0 driver. It reads Tctl/Tdie and up to two chiplet temperatures. Corsair Lite does not install or start a driver. The CPU card stays hidden when the driver or processor is unsupported.
+
+The USB-connected RM650i (1B1C:1C0A) reports total DC output in watts, two temperatures and fan RPM. Wall consumption also includes conversion losses. The monitor leaves the PSU's fan and protection settings alone. Close other PSU monitoring software before probing the device.
+
 To inspect your connected Corsair HID devices, firmware version, RPMs, coolant temperature, and RGB channels from the terminal:
 
 ```powershell
@@ -54,6 +67,8 @@ go run ./cmd/probe
 Settings are saved automatically to `%APPDATA%\corsair-lite\config.json`.
 
 ## Credits & Protocol References
+
+Temperature decoding and USB message formats follow the [Linux k10temp](https://github.com/torvalds/linux/blob/master/drivers/hwmon/k10temp.c) and [corsair-psu](https://github.com/torvalds/linux/blob/master/drivers/hwmon/corsair-psu.c) sensor drivers.
 
 Commander CORE USB HID protocol reverse-engineering builds on the work of the open-source community, particularly [OpenLinkHub](https://github.com/jurkovic-nikola/OpenLinkHub), [liquidctl](https://github.com/liquidctl/liquidctl), and [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB).
 
