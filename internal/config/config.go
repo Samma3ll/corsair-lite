@@ -38,6 +38,8 @@ type RGBConfig struct {
 	Brightness uint8    `json:"brightness"`
 	Speed      uint8    `json:"speed"`
 	Color      ColorRGB `json:"color"`
+	SyncMSI    bool     `json:"sync_msi"`
+	SyncRAM    bool     `json:"sync_ram"`
 }
 
 // Config is the full persisted application configuration.
@@ -62,6 +64,8 @@ func Default() Config {
 			Brightness: 70,
 			Speed:      45,
 			Color:      ColorRGB{R: 0, G: 195, B: 255},
+			SyncMSI:    true,
+			SyncRAM:    true,
 		},
 		StartMinimized: false,
 	}

@@ -9,35 +9,46 @@ import (
 
 	"github.com/Samma3ll/corsair-lite/internal/config"
 	"github.com/Samma3ll/corsair-lite/internal/corsair"
+	"github.com/Samma3ll/corsair-lite/internal/eneram"
+	"github.com/Samma3ll/corsair-lite/internal/msi"
 )
 
 const emergencyCoolantTempC = 48.0
 
-// State is a thread-safe snapshot of both hardware telemetry and current user config.
+// State is a thread-safe snapshot of hardware telemetry, synced RGB devices, and current user config.
 type State struct {
 	Hardware corsair.Snapshot
+	MSI      msi.Snapshot
+	RAM      eneram.Snapshot
 	Config   config.Config
 	SavedAt  time.Time
 }
 
-// Engine manages the Commander CORE lifecycle, cooling loop, RGB animation loop, and config persistence.
+// Engine manages the Commander CORE lifecycle, cooling loop, synced RGB loops (Corsair, MSI MB, ENE RAM), and config persistence.
 type Engine struct {
 	mu           sync.RWMutex
 	ctrl         *corsair.Controller
+	msiCtrl      *msi.Controller
+	ramCtrl      *eneram.Controller
 	cfg          config.Config
 	snap         corsair.Snapshot
+	msiSnap      msi.Snapshot
+	ramSnap      eneram.Snapshot
 	savedAt      time.Time
 	lastDuties   map[int]uint8
 	lastSpeedSet time.Time
+	rgbStart     time.Time
 
 	speedWake chan struct{}
 	rgbWake   chan struct{}
+	msiWake   chan struct{}
+	ramWake   chan struct{}
 	stopCh    chan struct{}
 	wg        sync.WaitGroup
 
-	cbMu       sync.RWMutex
-	listeners  []func(State)
-	stopped    bool
+	cbMu      sync.RWMutex
+	listeners []func(State)
+	stopped   bool
 }
 
 // New creates a new Engine with the given initial configuration.
@@ -45,8 +56,11 @@ func New(cfg config.Config) *Engine {
 	cfg.Normalize()
 	return &Engine{
 		cfg:       cfg,
+		rgbStart:  time.Now(),
 		speedWake: make(chan struct{}, 1),
 		rgbWake:   make(chan struct{}, 1),
+		msiWake:   make(chan struct{}, 1),
+		ramWake:   make(chan struct{}, 1),
 		stopCh:    make(chan struct{}),
 	}
 }
@@ -76,6 +90,8 @@ func (e *Engine) State() State {
 	defer e.mu.RUnlock()
 	return State{
 		Hardware: e.snap,
+		MSI:      e.msiSnap,
+		RAM:      e.ramSnap,
 		Config:   e.cfg,
 		SavedAt:  e.savedAt,
 	}
@@ -112,16 +128,26 @@ func (e *Engine) wakeRGB() {
 	case e.rgbWake <- struct{}{}:
 	default:
 	}
+	select {
+	case e.msiWake <- struct{}{}:
+	default:
+	}
+	select {
+	case e.ramWake <- struct{}{}:
+	default:
+	}
 }
 
-// Start launches the hardware telemetry/cooling loop and RGB loop.
+// Start launches the hardware telemetry/cooling loop and synchronized RGB loops.
 func (e *Engine) Start() {
-	e.wg.Add(2)
+	e.wg.Add(4)
 	go e.coolingLoop()
 	go e.rgbLoop()
+	go e.msiRGBLoop()
+	go e.ramRGBLoop()
 }
 
-// Stop halts all loops and cleanly restores Commander CORE Hardware Mode.
+// Stop halts all loops and cleanly restores Commander CORE Hardware Mode and closes auxiliary RGB handles.
 func (e *Engine) Stop() {
 	e.mu.Lock()
 	if e.stopped {
@@ -136,11 +162,21 @@ func (e *Engine) Stop() {
 
 	e.mu.Lock()
 	ctrl := e.ctrl
+	msiCtrl := e.msiCtrl
+	ramCtrl := e.ramCtrl
 	e.ctrl = nil
+	e.msiCtrl = nil
+	e.ramCtrl = nil
 	e.mu.Unlock()
 
 	if ctrl != nil {
 		_ = ctrl.Close()
+	}
+	if msiCtrl != nil {
+		_ = msiCtrl.Close()
+	}
+	if ramCtrl != nil {
+		_ = ramCtrl.Close()
 	}
 }
 
@@ -182,6 +218,92 @@ func (e *Engine) disconnectWithErr(err error) {
 	e.snap.Connected = false
 	if err != nil {
 		e.snap.LastError = err.Error()
+	}
+	e.mu.Unlock()
+
+	if ctrl != nil {
+		_ = ctrl.Close()
+	}
+	e.notify()
+}
+
+func (e *Engine) ensureMSIConnected() *msi.Controller {
+	e.mu.RLock()
+	ctrl := e.msiCtrl
+	e.mu.RUnlock()
+	if ctrl != nil {
+		return ctrl
+	}
+
+	newCtrl, err := msi.FindAndOpen()
+	if err != nil {
+		e.mu.Lock()
+		e.msiSnap.Connected = false
+		e.msiSnap.LastError = err.Error()
+		e.mu.Unlock()
+		e.notify()
+		return nil
+	}
+
+	snap := newCtrl.Snapshot()
+	e.mu.Lock()
+	e.msiCtrl = newCtrl
+	e.msiSnap = snap
+	e.mu.Unlock()
+	e.notify()
+	return newCtrl
+}
+
+func (e *Engine) disconnectMSIWithErr(err error) {
+	e.mu.Lock()
+	ctrl := e.msiCtrl
+	e.msiCtrl = nil
+	e.msiSnap.Connected = false
+	if err != nil {
+		e.msiSnap.LastError = err.Error()
+	}
+	e.mu.Unlock()
+
+	if ctrl != nil {
+		_ = ctrl.Close()
+	}
+	e.notify()
+}
+
+func (e *Engine) ensureRAMConnected() *eneram.Controller {
+	e.mu.RLock()
+	ctrl := e.ramCtrl
+	e.mu.RUnlock()
+	if ctrl != nil {
+		return ctrl
+	}
+
+	newCtrl, err := eneram.FindAndOpen()
+	if err != nil {
+		e.mu.Lock()
+		e.ramSnap.Connected = false
+		e.ramSnap.LastError = err.Error()
+		e.mu.Unlock()
+		e.notify()
+		return nil
+	}
+
+	snap := newCtrl.Snapshot()
+	e.mu.Lock()
+	e.ramCtrl = newCtrl
+	e.ramSnap = snap
+	e.mu.Unlock()
+	e.notify()
+	return newCtrl
+}
+
+func (e *Engine) disconnectRAMWithErr(err error) {
+	e.mu.Lock()
+	ctrl := e.ramCtrl
+	e.ramCtrl = nil
+	e.ramSnap.Connected = false
+	if err != nil {
+		e.ramSnap.LastError = err.Error()
 	}
 	e.mu.Unlock()
 
@@ -329,7 +451,6 @@ func computeTargets(snap corsair.Snapshot, cfg config.Config) map[int]uint8 {
 func (e *Engine) rgbLoop() {
 	defer e.wg.Done()
 
-	start := time.Now()
 	var staticAppliedKey string
 
 	frameTimer := time.NewTimer(50 * time.Millisecond)
@@ -371,10 +492,180 @@ func (e *Engine) rgbLoop() {
 			continue
 		}
 
-		elapsed := time.Since(start).Seconds()
+		elapsed := time.Since(e.rgbStart).Seconds()
 		frame := renderRGBFrame(cfg.RGB, snap, elapsed)
 		_ = ctrl.WriteRGBFrame(frame)
 		frameTimer.Reset(40 * time.Millisecond)
+	}
+}
+
+func (e *Engine) msiRGBLoop() {
+	defer e.wg.Done()
+
+	var (
+		lastAppliedKey string
+		lastConnectTry time.Time
+	)
+
+	frameTimer := time.NewTimer(100 * time.Millisecond)
+	defer frameTimer.Stop()
+
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-e.msiWake:
+			lastAppliedKey = ""
+		case <-frameTimer.C:
+		}
+
+		e.mu.RLock()
+		cfg := e.cfg
+		corsairSnap := e.snap
+		ctrl := e.msiCtrl
+		e.mu.RUnlock()
+
+		if ctrl == nil {
+			if time.Since(lastConnectTry) >= 5*time.Second || lastConnectTry.IsZero() {
+				lastConnectTry = time.Now()
+				ctrl = e.ensureMSIConnected()
+			}
+			if ctrl == nil {
+				frameTimer.Reset(1 * time.Second)
+				continue
+			}
+			lastAppliedKey = ""
+		}
+
+		if !cfg.RGB.SyncMSI {
+			lastAppliedKey = ""
+			frameTimer.Reset(500 * time.Millisecond)
+			continue
+		}
+
+		if cfg.RGB.Mode == config.RGBModeRainbow {
+			elapsed := time.Since(e.rgbStart).Seconds()
+			palette := renderPalette(cfg.RGB, corsairSnap, 6, elapsed)
+			msiCols := make([]msi.RGB, len(palette))
+			for i, c := range palette {
+				msiCols[i] = msi.RGB{R: c.R, G: c.G, B: c.B}
+			}
+			if err := ctrl.SetGradientColors(msiCols); err != nil {
+				e.disconnectMSIWithErr(err)
+			}
+			frameTimer.Reset(65 * time.Millisecond)
+			continue
+		}
+
+		elapsed := time.Since(e.rgbStart).Seconds()
+		col := renderUniformColor(cfg.RGB, corsairSnap, elapsed)
+		isOff := cfg.RGB.Mode == config.RGBModeOff || cfg.RGB.Brightness == 0
+		key := makeUniformColorKey(col, isOff)
+
+		if key != lastAppliedKey {
+			if err := ctrl.SetSolidColor(msi.RGB{R: col.R, G: col.G, B: col.B}, isOff); err != nil {
+				e.disconnectMSIWithErr(err)
+				frameTimer.Reset(1 * time.Second)
+				continue
+			}
+			lastAppliedKey = key
+		}
+
+		if cfg.RGB.Mode == config.RGBModeBreathing {
+			frameTimer.Reset(65 * time.Millisecond)
+		} else {
+			frameTimer.Reset(400 * time.Millisecond)
+		}
+	}
+}
+
+func (e *Engine) ramRGBLoop() {
+	defer e.wg.Done()
+
+	var (
+		lastAppliedKey string
+		lastConnectTry time.Time
+	)
+
+	frameTimer := time.NewTimer(150 * time.Millisecond)
+	defer frameTimer.Stop()
+
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-e.ramWake:
+			lastAppliedKey = ""
+		case <-frameTimer.C:
+		}
+
+		e.mu.RLock()
+		cfg := e.cfg
+		corsairSnap := e.snap
+		ramSnap := e.ramSnap
+		ctrl := e.ramCtrl
+		e.mu.RUnlock()
+
+		if ctrl == nil {
+			if time.Since(lastConnectTry) >= 5*time.Second || lastConnectTry.IsZero() {
+				lastConnectTry = time.Now()
+				ctrl = e.ensureRAMConnected()
+				if ctrl != nil {
+					ramSnap = ctrl.Snapshot()
+				}
+			}
+			if ctrl == nil {
+				frameTimer.Reset(1 * time.Second)
+				continue
+			}
+			lastAppliedKey = ""
+		}
+
+		if !cfg.RGB.SyncRAM || ramSnap.TotalLEDs == 0 {
+			lastAppliedKey = ""
+			frameTimer.Reset(500 * time.Millisecond)
+			continue
+		}
+
+		if cfg.RGB.Mode == config.RGBModeRainbow {
+			elapsed := time.Since(e.rgbStart).Seconds()
+			palette := renderPalette(cfg.RGB, corsairSnap, ramSnap.TotalLEDs, elapsed)
+			ramCols := make([]eneram.RGB, len(palette))
+			for i, c := range palette {
+				ramCols[i] = eneram.RGB{R: c.R, G: c.G, B: c.B}
+			}
+			if err := ctrl.WriteFrame(ramCols); err != nil {
+				e.disconnectRAMWithErr(err)
+			}
+			frameTimer.Reset(90 * time.Millisecond)
+			continue
+		}
+
+		elapsed := time.Since(e.rgbStart).Seconds()
+		col := renderUniformColor(cfg.RGB, corsairSnap, elapsed)
+		isOff := cfg.RGB.Mode == config.RGBModeOff || cfg.RGB.Brightness == 0
+		key := makeUniformColorKey(col, isOff)
+
+		if key != lastAppliedKey {
+			ramCols := make([]eneram.RGB, ramSnap.TotalLEDs)
+			if !isOff {
+				for i := range ramCols {
+					ramCols[i] = eneram.RGB{R: col.R, G: col.G, B: col.B}
+				}
+			}
+			if err := ctrl.WriteFrame(ramCols); err != nil {
+				e.disconnectRAMWithErr(err)
+				frameTimer.Reset(1 * time.Second)
+				continue
+			}
+			lastAppliedKey = key
+		}
+
+		if cfg.RGB.Mode == config.RGBModeBreathing {
+			frameTimer.Reset(90 * time.Millisecond)
+		} else {
+			frameTimer.Reset(400 * time.Millisecond)
+		}
 	}
 }
 
@@ -391,41 +682,28 @@ func makeStaticKey(r config.RGBConfig, totalLEDs int) string {
 	})
 }
 
-func renderRGBFrame(r config.RGBConfig, snap corsair.Snapshot, elapsedSec float64) []corsair.RGB {
-	n := snap.TotalLEDs
-	out := make([]corsair.RGB, n)
-	if n == 0 || r.Mode == config.RGBModeOff || r.Brightness == 0 {
-		return out
+func makeUniformColorKey(c corsair.RGB, off bool) string {
+	offByte := byte(0)
+	if off {
+		offByte = 1
 	}
+	return string([]byte{offByte, c.R, c.G, c.B})
+}
 
+func renderUniformColor(r config.RGBConfig, snap corsair.Snapshot, elapsedSec float64) corsair.RGB {
+	if r.Mode == config.RGBModeOff || r.Brightness == 0 {
+		return corsair.RGB{}
+	}
 	bright := float64(r.Brightness) / 100.0
 	speedFactor := 0.25 + (float64(r.Speed)/100.0)*2.25
 
 	switch r.Mode {
 	case config.RGBModeStatic:
-		c := scaleColor(r.Color, bright)
-		for i := range out {
-			out[i] = c
-		}
-
+		return scaleColor(r.Color, bright)
 	case config.RGBModeBreathing:
-		// Smooth sine wave between 12% and 100% brightness
 		wave := 0.56 + 0.44*math.Sin(elapsedSec*speedFactor*math.Pi)
-		c := scaleColor(r.Color, bright*wave)
-		for i := range out {
-			out[i] = c
-		}
-
-	case config.RGBModeRainbow:
-		baseHue := math.Mod(elapsedSec*speedFactor*60.0, 360.0)
-		for i := 0; i < n; i++ {
-			hue := math.Mod(baseHue+(float64(i)/float64(n))*360.0, 360.0)
-			rr, gg, bb := hsvToRGB(hue, 1.0, bright)
-			out[i] = corsair.RGB{R: rr, G: gg, B: bb}
-		}
-
+		return scaleColor(r.Color, bright*wave)
 	case config.RGBModeTemp:
-		// Smooth gradient from cool blue (26°C) -> teal (32°C) -> amber (38°C) -> red (44°C+)
 		temp := snap.CoolantTempC
 		if !snap.HasCoolant {
 			temp = 32.0
@@ -437,16 +715,39 @@ func renderRGBFrame(r config.RGBConfig, snap corsair.Snapshot, elapsedSec float6
 		if t > 1 {
 			t = 1
 		}
-		// Hue 210° (cool blue) down to 0° (hot red)
 		hue := (1.0 - t) * 210.0
 		rr, gg, bb := hsvToRGB(hue, 1.0, bright)
-		c := corsair.RGB{R: rr, G: gg, B: bb}
-		for i := range out {
-			out[i] = c
-		}
+		return corsair.RGB{R: rr, G: gg, B: bb}
+	default:
+		return scaleColor(r.Color, bright)
 	}
+}
 
+func renderPalette(r config.RGBConfig, snap corsair.Snapshot, n int, elapsedSec float64) []corsair.RGB {
+	out := make([]corsair.RGB, n)
+	if n == 0 || r.Mode == config.RGBModeOff || r.Brightness == 0 {
+		return out
+	}
+	if r.Mode == config.RGBModeRainbow {
+		bright := float64(r.Brightness) / 100.0
+		speedFactor := 0.25 + (float64(r.Speed)/100.0)*2.25
+		baseHue := math.Mod(elapsedSec*speedFactor*60.0, 360.0)
+		for i := 0; i < n; i++ {
+			hue := math.Mod(baseHue+(float64(i)/float64(n))*360.0, 360.0)
+			rr, gg, bb := hsvToRGB(hue, 1.0, bright)
+			out[i] = corsair.RGB{R: rr, G: gg, B: bb}
+		}
+		return out
+	}
+	c := renderUniformColor(r, snap, elapsedSec)
+	for i := range out {
+		out[i] = c
+	}
 	return out
+}
+
+func renderRGBFrame(r config.RGBConfig, snap corsair.Snapshot, elapsedSec float64) []corsair.RGB {
+	return renderPalette(r, snap, snap.TotalLEDs, elapsedSec)
 }
 
 func scaleColor(c config.ColorRGB, factor float64) corsair.RGB {

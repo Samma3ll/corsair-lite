@@ -15,7 +15,9 @@ Controls your **AIO pump**, **connected PWM fans**, **coolant temperature curves
   - Restores Commander CORE **Hardware Mode** cleanly on exit or Windows shutdown.
 - **RGB Lighting:**
   - Automatic detection of connected AIO pump cap LEDs and Corsair RGB fan channels (QL, LL, HD, ML PRO, 8-LED, strips).
-  - Modes: **Static**, **Breathing**, **Rainbow**, **Coolant Temp Reactive**, and **Off**.
+  - **MSI Mystic Light 185-byte USB HID motherboard sync** (`VID 0x1462`, e.g. MSI Prestige X570 Creation `MS-7C36`) — zero kernel driver required, pure USB HID feature reports (volatile RAM updates only, no flash wear).
+  - **ENE SMBus RGB RAM sync** (e.g. G.Skill Trident Z Neo / RGB) over AMD PIIX4 SMBus via `WinRing0x64` with cross-app SMBus mutex locking (`Global\Access_SMBUS.HTP.Method`).
+  - Modes: **Static**, **Breathing**, **Rainbow**, **Coolant Temp Reactive**, and **Off** — synchronized across Commander CORE, MSI motherboard, and RAM with per-device enable toggles.
   - Brightness, effect speed, color swatches, and RGB sliders.
 - **System Tray:**
   - Live hover tooltip showing coolant temp and pump RPM.
@@ -24,6 +26,8 @@ Controls your **AIO pump**, **connected PWM fans**, **coolant temperature curves
 ## Prerequisites
 
 - **Close and disable Corsair iCUE** (including `CorsairService` in Windows Services) before running `corsair-lite`, as only one app can communicate with the Commander CORE USB HID interface at a time.
+- **Close and disable MSI Center / `Mystic_Light_Service`** if syncing MSI motherboard or ENE RAM RGB, to avoid HID and SMBus conflicts.
+- **RAM RGB (ENE SMBus):** requires `WinRing0x64` (`\\.\WinRing0_1_2_0`) on AMD PIIX4 SMBus (`0x0B00`/`0x0B20`).
 - Go 1.24+ (no GCC / MinGW needed).
 
 ## Build & Run

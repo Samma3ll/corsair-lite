@@ -3,40 +3,62 @@
 package main
 
 import (
+	"flag"
 	"fmt"
-	"os"
+	"strings"
 
 	"github.com/Samma3ll/corsair-lite/internal/corsair"
+	"github.com/Samma3ll/corsair-lite/internal/eneram"
 	"github.com/Samma3ll/corsair-lite/internal/hidwin"
+	"github.com/Samma3ll/corsair-lite/internal/msi"
 )
 
 func main() {
+	target := flag.String("device", "all", "Device to probe: all, corsair, msi, ram")
+	flag.Parse()
+
+	switch strings.ToLower(*target) {
+	case "corsair":
+		probeCorsair()
+	case "msi":
+		probeMSI()
+	case "ram":
+		probeRAM()
+	default:
+		probeCorsair()
+		probeMSI()
+		probeRAM()
+	}
+}
+
+func probeCorsair() {
 	fmt.Println("=== Enumerating Corsair HID devices (VID 0x1B1C) ===")
 	devs, err := hidwin.Enumerate(corsair.VendorID, 0)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Enumerate error: %v\n", err)
-		os.Exit(1)
+		fmt.Printf("Enumerate error: %v\n", err)
+		return
 	}
 	for i, d := range devs {
-		fmt.Printf("[%d] VID=%04X PID=%04X UsagePage=%04X Usage=%04X In=%d Out=%d Product=%q Serial=%q\n    Path: %s\n",
-			i, d.VendorID, d.ProductID, d.UsagePage, d.Usage, d.InputReportByteLength, d.OutputReportByteLength,
+		fmt.Printf("[%d] VID=%04X PID=%04X UsagePage=%04X Usage=%04X In=%d Out=%d Feat=%d Product=%q Serial=%q\n    Path: %s\n",
+			i, d.VendorID, d.ProductID, d.UsagePage, d.Usage,
+			d.InputReportByteLength, d.OutputReportByteLength, d.FeatureReportByteLength,
 			d.Product, d.Serial, d.Path)
 	}
 
 	fmt.Println("\n=== Probing Commander CORE ===")
 	ctrl, err := corsair.FindAndOpen()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "FindAndOpen error: %v\n", err)
-		os.Exit(1)
+		fmt.Printf("Commander CORE unavailable: %v\n", err)
+		return
 	}
 	defer func() {
-		fmt.Println("\nRestoring Hardware Mode and closing...")
+		fmt.Println("Restoring Commander CORE Hardware Mode and closing...")
 		_ = ctrl.Close()
 	}()
 
 	snap, err := ctrl.Poll()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Poll warning: %v\n", err)
+		fmt.Printf("Poll warning: %v\n", err)
 	}
 
 	fmt.Printf("Product  : %s\n", snap.Product)
@@ -66,5 +88,40 @@ func main() {
 		} else {
 			fmt.Printf("  Port %d (%s): empty\n", l.Index, l.Name)
 		}
+	}
+}
+
+func probeMSI() {
+	fmt.Println("\n=== Probing MSI Mystic Light Motherboard (VID 0x1462) ===")
+	ctrl, err := msi.FindAndOpen()
+	if err != nil {
+		fmt.Printf("MSI Mystic Light unavailable: %v\n", err)
+		return
+	}
+	defer func() { _ = ctrl.Close() }()
+
+	snap := ctrl.Snapshot()
+	fmt.Printf("Product  : %s\n", snap.Product)
+	fmt.Printf("PID      : 0x%04X\n", snap.ProductID)
+	if snap.Firmware != "" {
+		fmt.Printf("Firmware : %s\n", snap.Firmware)
+	}
+	fmt.Printf("Zones    : %s\n", strings.Join(snap.Zones, ", "))
+}
+
+func probeRAM() {
+	fmt.Println("\n=== Probing ENE SMBus RGB RAM ===")
+	ctrl, err := eneram.FindAndOpen()
+	if err != nil {
+		fmt.Printf("ENE RAM unavailable: %v\n", err)
+		return
+	}
+	defer func() { _ = ctrl.Close() }()
+
+	snap := ctrl.Snapshot()
+	fmt.Printf("Detected %d stick(s), %d LEDs total:\n", len(snap.Sticks), snap.TotalLEDs)
+	for i, s := range snap.Sticks {
+		fmt.Printf("  Stick %d: Bus=0x%04X Addr=0x%02X Version=%q LEDs=%d DirectReg=0x%04X\n",
+			i+1, s.BusPort, s.Address, s.Version, s.LEDCount, s.DirectReg)
 	}
 }
